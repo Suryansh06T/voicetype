@@ -1,0 +1,18 @@
+// Add "custom/voicetype" to modules-right in ~/.config/waybar/config,
+// then add this module definition.
+//
+// Use absolute paths: Waybar inherits Hyprland's minimal PATH and does not
+// expand ~ in command strings.
+"custom/voicetype": {
+  "exec": "/home/tomato/.local/bin/voicetype waybar",
+  "return-type": "json",
+  // The daemon sends SIGRTMIN+8 on every state change, so the 10 s poll is
+  // only a fallback.  A 1 s interval spawned a Python process every second.
+  "interval": 10,
+  "signal": 8,
+  "format": "{}",
+  "tooltip": true,
+  "on-click": "/home/tomato/.local/bin/voicetype-trigger toggle",
+  "on-click-right": "/home/tomato/.local/bin/voicetype-trigger cancel",
+  "on-click-middle": "/usr/bin/kitty -e nvim /home/tomato/.config/voicetype/config.toml"
+}

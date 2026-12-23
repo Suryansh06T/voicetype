@@ -1,0 +1,3717 @@
+#!/usr/bin/python3
+"""voicetype - voice typing for Hyprland/Waybar.
+
+Records a short utterance with PipeWire, sends it to Deepgram or to an OpenAI
+model through OpenRouter, and falls back to a local whisper.cpp + Vulkan build
+when the cloud path is unavailable.  Text is pasted into the focused Wayland
+window (clipboard + one paste keystroke) and left on the clipboard as a
+recovery path.
+
+No third-party Python packages are required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import getpass
+import hashlib
+import http.client
+import json
+import logging
+import logging.handlers
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from array import array
+from pathlib import Path
+
+APP = "voicetype"
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / APP
+CONFIG_PATH = CONFIG_DIR / "config.toml"
+DATA_DIR = HOME / ".local" / "share" / APP
+MODEL_DIR = DATA_DIR / "models"
+WHISPER_DIR = DATA_DIR / "whisper"
+STATE_DIR = HOME / ".local" / "state" / APP
+LOG_PATH = STATE_DIR / "daemon.log"
+RUNTIME_BASE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/{APP}-{os.getuid()}"))
+RUNTIME_DIR = RUNTIME_BASE / APP
+SOCKET_PATH = RUNTIME_DIR / "daemon.sock"
+PID_PATH = RUNTIME_DIR / "daemon.pid"
+LOCK_PATH = RUNTIME_DIR / "daemon.lock"
+STATE_PATH = RUNTIME_DIR / "state.json"
+RAW_PATH = RUNTIME_DIR / "recording.raw"
+WAV_PATH = RUNTIME_DIR / "recording.wav"
+DEFAULT_MODEL = MODEL_DIR / "ggml-base.en.bin"
+DEFAULT_KEY_FILE = CONFIG_DIR / "deepgram.key"
+DEFAULT_OPENROUTER_KEY_FILE = CONFIG_DIR / "openrouter.key"
+
+DEFAULTS = {
+    "engine": {
+        "primary": "deepgram",
+        "fallback": ["whisper_cpp"],
+        "fallback_enabled": True,
+        "deepgram_cooldown_seconds": 300,
+        "openrouter_cooldown_seconds": 300,
+        "deepgram": {
+            "base_url": "https://api.deepgram.com",
+            "model": "nova-3",
+            "language": "en",
+            "smart_format": True,
+            "punctuate": True,
+            "timeout_seconds": 15,
+            "api_key_file": "~/.config/voicetype/deepgram.key",
+            "api_key_env": "DEEPGRAM_API_KEY",
+        },
+        "openrouter": {
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": "openai/gpt-transcribe",
+            "language": "en",
+            "prompt": "",
+            "keyterms": [],
+            "timeout_seconds": 60,
+            "api_key_file": "~/.config/voicetype/openrouter.key",
+            "api_key_env": "OPENROUTER_API_KEY",
+        },
+        "whisper_cpp": {
+            "model": "~/.local/share/voicetype/models/ggml-base.en.bin",
+            "language": "en",
+            "threads": 6,
+            "use_gpu": True,
+            "prewarm": True,
+            "prompt": "",
+            "suppress_nst": True,
+            "no_speech_threshold": 0.6,
+            "vad": True,
+            "vad_model": "~/.local/share/voicetype/models/ggml-silero-v6.2.0.bin",
+            "vad_threshold": 0.5,
+            "timeout_seconds": 120,
+        },
+    },
+    "audio": {
+        "device": "",
+        "internal_device": "",
+        # Bluetooth source kept for `voicetype mic headset`; unused while the
+        # capture device points at the internal mic.
+        "headset_device": "",
+        "sample_rate": 16000,
+        "channels": 1,
+        "max_seconds": 600,
+        "min_seconds": 0.3,
+        # Keep capturing briefly after release so the last consonant is not clipped.
+        "stop_tail_ms": 40,
+        "vad_gate": True,
+        # auto: skip the model VAD for clearly loud speech; still gate silence.
+        # always: run the model VAD for every cloud utterance.
+        # never: only use the cheap peak check.
+        "vad_gate_cloud": "auto",
+        "silence_peak": 100,
+        "speech_peak": 4000,
+        "vad_min_speech_ms": 200,
+        "bluetooth_switch": True,
+        "bluetooth_hfp_profile": "headset-head-unit",
+        "bluetooth_switch_timeout": 4.0,
+        "bluetooth_settle_seconds": 0.5,
+        "bluetooth_fallback_internal": True,
+        # Try to reconnect a paired-but-disconnected headset before recording.
+        # Off by default: a headset that is out of range would stall recording
+        # for several seconds; the internal mic is used instead.
+        "bluetooth_reconnect": False,
+        "bluetooth_connect_timeout": 5.0,
+    },
+    "typing": {
+        "method": "paste",
+        "paste_min_chars": 40,
+        "terminal_paste_key": "ctrl+shift+v",
+        "append_space": True,
+        "timeout_seconds": 30,
+    },
+    "ui": {
+        "notifications": "errors",
+        "waybar_signal": 8,
+        "show_fallback_notification": True,
+        "fallback_notify_seconds": 300,
+    },
+    "http": {
+        # Prefer IPv4 for cloud requests. Broken IPv6 routes (notably NAT64)
+        # can otherwise add seconds to the first request.
+        "prefer_ipv4": True,
+    },
+}
+
+ENGINE_LABELS = {
+    "deepgram": "Deepgram",
+    "openrouter": "OpenRouter",
+    "whisper_cpp": "local whisper.cpp",
+}
+
+CLOUD_ENGINES = ("deepgram", "openrouter")
+
+ENGINE_KEY_FILES = {
+    "deepgram": DEFAULT_KEY_FILE,
+    "openrouter": DEFAULT_OPENROUTER_KEY_FILE,
+}
+
+LOGGER = logging.getLogger(APP)
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+def expand_path(value: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(value))))
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_config() -> dict:
+    cfg = copy.deepcopy(DEFAULTS)
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH, "rb") as fh:
+                data = tomllib_load(fh)
+            cfg = deep_merge(cfg, data)
+        except Exception as exc:  # noqa: BLE001 - surface a useful error
+            raise RuntimeError(f"cannot read {CONFIG_PATH}: {exc}") from exc
+    return cfg
+
+
+def tomllib_load(fh):
+    import tomllib
+
+    return tomllib.load(fh)
+
+
+def ensure_dirs() -> None:
+    for path in (CONFIG_DIR, DATA_DIR, MODEL_DIR, STATE_DIR, RUNTIME_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(RUNTIME_DIR, 0o700)
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
+    ensure_dirs()
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    ensure_dirs()
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def setup_logging(foreground: bool = False) -> None:
+    ensure_dirs()
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fh = logging.handlers.RotatingFileHandler(
+        LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    )
+    fh.setFormatter(fmt)
+    LOGGER.addHandler(fh)
+    if foreground:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        LOGGER.addHandler(sh)
+
+
+def notify(cfg: dict, title: str, body: str, urgency: str = "normal") -> None:
+    if cfg.get("ui", {}).get("notifications", "errors") == "none":
+        return
+    cmd = ["notify-send", "-a", APP, "-u", urgency, "-i", "audio-input-microphone", title, body]
+    try:
+        subprocess.run(cmd, check=False, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        LOGGER.debug("notify-send failed", exc_info=True)
+
+
+def signal_waybar(cfg: dict) -> None:
+    sig = int(cfg.get("ui", {}).get("waybar_signal", 8) or 0)
+    if sig <= 0:
+        return
+    try:
+        subprocess.run(["pkill", f"-RTMIN+{sig}", "-x", "waybar"], check=False,
+                       timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        LOGGER.debug("could not signal waybar", exc_info=True)
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    text = re.sub(
+        r"\[\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}\]",
+        " ",
+        text,
+    )
+    # Whisper sometimes labels non-speech sounds as (explosion), [MUSIC], etc.
+    non_speech = (
+        "blank_audio", "silence", "music", "noise", "inaudible", "static",
+        "wind", "explosion", "applause", "laughter", "crying", "sighs",
+        "breathing", "throat clearing", "birds chirping", "beep", "clicking",
+    )
+    for token in non_speech:
+        text = re.sub(
+            rf"[\[\(]\s*{re.escape(token)}[^\]\)]*[\]\)]",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+    text = text.replace("♪", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    # If the only thing left is a bracketed annotation, treat it as silence.
+    if re.fullmatch(r"[\[\(][^\]\)]*[\]\)]", text):
+        return ""
+    return text
+
+
+def daemon_alive() -> bool:
+    try:
+        pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def daemon_lock_free() -> bool:
+    """True when no daemon holds the runtime lock."""
+    if not LOCK_PATH.parent.exists():
+        return True
+    try:
+        fh = open(LOCK_PATH, "a+", encoding="utf-8")
+    except OSError:
+        # No usable lock file means there is no daemon to wait for.
+        return True
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def wait_for_daemon_exit(timeout: float = 10.0) -> bool:
+    """Wait until the previous daemon has released its PID and lock."""
+    deadline = time.time() + max(0.1, timeout)
+    while time.time() < deadline:
+        if not daemon_alive() and daemon_lock_free():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Engines
+# ---------------------------------------------------------------------------
+
+class EngineError(Exception):
+    def __init__(self, message: str, *, status: int | None = None,
+                 cooldown: bool = False, retryable: bool = True):
+        super().__init__(message)
+        self.status = status
+        self.cooldown = cooldown
+        self.retryable = retryable
+
+
+class HttpResult:
+    __slots__ = ("status", "body", "headers")
+
+    def __init__(self, status: int, body: bytes, headers):
+        self.status = status
+        self.body = body
+        self.headers = headers
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that connects over IPv4 without the IPv6 wait."""
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            return super().connect()
+        infos = socket.getaddrinfo(
+            self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+        )
+        if not infos:
+            raise OSError(f"no IPv4 address for {self.host}")
+        self.sock = socket.create_connection(
+            infos[0][4], self.timeout, self.source_address
+        )
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects over IPv4 while keeping the TLS hostname."""
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            return super().connect()
+        infos = socket.getaddrinfo(
+            self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+        )
+        if not infos:
+            raise OSError(f"no IPv4 address for {self.host}")
+        sock = socket.create_connection(
+            infos[0][4], self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class WarmHTTP:
+    """One persistent HTTPS connection, reused across utterances.
+
+    HTTP/1.1 keep-alive removes DNS + TCP + TLS from every request.  The
+    connection is warmed at daemon start and transparently reconnected once if
+    the server has closed an idle socket.  Proxy environments fall back to
+    urllib so existing HTTPS_PROXY behaviour is preserved.
+    """
+
+    def __init__(self, base_url: str, timeout: float, prefer_ipv4: bool = True):
+        parts = urllib.parse.urlsplit(base_url)
+        self.scheme = (parts.scheme or "https").lower()
+        self.host = parts.hostname or ""
+        self.port = parts.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parts.path.rstrip("/")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        self.prefer_ipv4 = bool(prefer_ipv4)
+        self._conn: http.client.HTTPConnection | None = None
+        self._lock = threading.Lock()
+        self._proxy = self._proxy_for_host()
+
+    def _proxy_for_host(self) -> bool:
+        try:
+            if urllib.request.proxy_bypass(self.host):
+                return False
+            proxies = urllib.request.getproxies()
+        except Exception:  # noqa: BLE001 - proxy detection is best effort
+            return False
+        return bool(proxies.get(self.scheme) or proxies.get("all"))
+
+    def _new_conn(self) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            context = ssl.create_default_context()
+            cls = (
+                _IPv4HTTPSConnection
+                if self.prefer_ipv4
+                else http.client.HTTPSConnection
+            )
+            return cls(self.host, self.port, timeout=self.timeout, context=context)
+        cls = _IPv4HTTPConnection if self.prefer_ipv4 else http.client.HTTPConnection
+        return cls(self.host, self.port, timeout=self.timeout)
+
+    def _ensure_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = self._new_conn()
+            self._conn.connect()
+        return self._conn
+
+    def _drop_conn(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def warm(self) -> None:
+        with self._lock:
+            try:
+                self._ensure_conn()
+            except Exception:  # noqa: BLE001 - warmup must never break startup
+                self._drop_conn()
+                LOGGER.debug("could not warm connection to %s", self.host, exc_info=True)
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_conn()
+
+    def request(
+        self, method: str, path: str, headers: dict, body: bytes
+    ) -> HttpResult:
+        if self._proxy:
+            return self._request_urllib(method, path, headers, body)
+        with self._lock:
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    conn = self._ensure_conn()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(self.timeout)
+                    conn.request(
+                        method, self.base_path + path, body=body, headers=headers
+                    )
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    result = HttpResult(resp.status, data, dict(resp.getheaders()))
+                    if resp.will_close:
+                        self._drop_conn()
+                    return result
+                except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+                    last_exc = exc
+                    self._drop_conn()
+                    if attempt == 1:
+                        break
+            raise EngineError(f"network error: {last_exc}") from last_exc
+
+    def _request_urllib(
+        self, method: str, path: str, headers: dict, body: bytes
+    ) -> HttpResult:
+        url = self.base_url + path
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return HttpResult(resp.status, resp.read(), dict(resp.getheaders()))
+        except urllib.error.HTTPError as exc:
+            return HttpResult(exc.code, exc.read(), dict(exc.headers.items()))
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            raise EngineError(f"network error: {reason}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise EngineError(
+                f"request timed out after {self.timeout:.0f}s"
+            ) from exc
+
+
+def _response_error_message(body: str) -> str:
+    text = body[:500].strip()
+    try:
+        parsed = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return re.sub(r"\s+", " ", text)[:300]
+    message = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            message = err.get("message") or err.get("code") or err.get("type")
+        elif err:
+            message = err
+        message = message or parsed.get("err_msg") or parsed.get("message")
+    if not message:
+        message = text
+    return re.sub(r"\s+", " ", str(message)).strip()[:300]
+
+
+def _engine_http_error(result: HttpResult) -> EngineError:
+    body = result.body.decode("utf-8", "replace")
+    message = _response_error_message(body)
+    cooldown = result.status in {401, 402, 403, 429}
+    return EngineError(
+        f"HTTP {result.status}: {message}",
+        status=result.status,
+        cooldown=cooldown,
+        retryable=not cooldown,
+    )
+
+
+class CloudEngine:
+    """Shared key, cooldown, and warm-connection handling for cloud STT."""
+
+    SECTION = ""
+    LABEL = ""
+    DEFAULT_KEY = DEFAULT_KEY_FILE
+    COOLDOWN_KEY = ""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.ecfg = cfg["engine"][self.SECTION]
+        self.cooldown_until = 0.0
+        self.last_key_hash: str | None = None
+        self._notified = False
+        self._http: WarmHTTP | None = None
+        self._http_lock = threading.Lock()
+        self.cooldown_seconds = int(
+            cfg["engine"].get(self.COOLDOWN_KEY, 300) or 300
+        )
+        self.timeout = float(self.ecfg.get("timeout_seconds", 30))
+
+    @property
+    def label(self) -> str:
+        return self.LABEL
+
+    # -- key handling -------------------------------------------------------
+    def key(self) -> str | None:
+        env_name = self.ecfg.get("api_key_env") or ""
+        env_value = os.environ.get(env_name, "").strip() if env_name else ""
+        if env_value:
+            return env_value
+        key_file = expand_path(self.ecfg.get("api_key_file", self.DEFAULT_KEY))
+        try:
+            value = key_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return value or None
+
+    def configured(self) -> bool:
+        return self.key() is not None
+
+    def masked_key(self) -> str:
+        key = self.key()
+        if not key:
+            return "not set"
+        return f"set (…{key[-4:]})"
+
+    def cooldown_remaining(self) -> int:
+        return max(0, int(self.cooldown_until - time.time()))
+
+    def reset(self) -> None:
+        self.cooldown_until = 0.0
+        self._notified = False
+        self.last_key_hash = None
+
+    def mark_success(self) -> None:
+        self.cooldown_until = 0.0
+        self._notified = False
+
+    def _check_key(self) -> str:
+        key = self.key()
+        if not key:
+            raise EngineError("API key not set", cooldown=False, retryable=False)
+
+        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        if self.last_key_hash and self.last_key_hash != key_hash:
+            self.reset()
+        self.last_key_hash = key_hash
+
+        remaining = self.cooldown_remaining()
+        if remaining > 0:
+            raise EngineError(
+                f"cooling down for {remaining}s", cooldown=False, retryable=False
+            )
+        return key
+
+    # -- transport ----------------------------------------------------------
+    def http(self) -> WarmHTTP:
+        with self._http_lock:
+            if self._http is None:
+                base_url = str(
+                    self.ecfg.get("base_url")
+                    or ("https://api.deepgram.com" if self.SECTION == "deepgram"
+                        else "https://openrouter.ai/api/v1")
+                )
+                prefer_ipv4 = bool(
+                    self.cfg.get("http", {}).get("prefer_ipv4", True)
+                )
+                self._http = WarmHTTP(base_url, self.timeout, prefer_ipv4)
+            return self._http
+
+    def warm(self) -> None:
+        if self.configured():
+            self.http().warm()
+
+    def close(self) -> None:
+        with self._http_lock:
+            if self._http is not None:
+                self._http.close()
+                self._http = None
+
+
+class DeepgramEngine(CloudEngine):
+    SECTION = "deepgram"
+    LABEL = "Deepgram"
+    DEFAULT_KEY = DEFAULT_KEY_FILE
+    COOLDOWN_KEY = "deepgram_cooldown_seconds"
+
+    def transcribe(self, wav_path: Path) -> str:
+        key = self._check_key()
+
+        params = {
+            "model": self.ecfg.get("model", "nova-3"),
+            "smart_format": str(bool(self.ecfg.get("smart_format", True))).lower(),
+            "punctuate": str(bool(self.ecfg.get("punctuate", True))).lower(),
+        }
+        language = self.ecfg.get("language")
+        if language:
+            params["language"] = language
+        path = "/v1/listen?" + urllib.parse.urlencode(params)
+
+        try:
+            wav_bytes = Path(wav_path).read_bytes()
+        except OSError as exc:
+            raise EngineError(f"cannot read audio: {exc}") from exc
+
+        result = self.http().request(
+            "POST",
+            path,
+            {
+                "Authorization": f"Token {key}",
+                "Content-Type": "audio/wav",
+                "Accept": "application/json",
+            },
+            wav_bytes,
+        )
+        if result.status >= 400:
+            raise _engine_http_error(result)
+
+        try:
+            data = json.loads(result.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EngineError("invalid JSON from Deepgram") from exc
+
+        try:
+            transcript = data["results"]["channels"][0]["alternatives"][0]["transcript"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise EngineError("unexpected Deepgram response") from exc
+
+        self.mark_success()
+        return clean_text(transcript)
+
+
+class OpenRouterEngine(CloudEngine):
+    SECTION = "openrouter"
+    LABEL = "OpenRouter"
+    DEFAULT_KEY = DEFAULT_OPENROUTER_KEY_FILE
+    COOLDOWN_KEY = "openrouter_cooldown_seconds"
+
+    def _multipart(self, wav_bytes: bytes) -> tuple[bytes, str]:
+        boundary = "----voicetype" + os.urandom(12).hex()
+        chunks: list[bytes] = []
+
+        def add_field(name: str, value: str) -> None:
+            chunks.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                    f"{value}\r\n"
+                ).encode("utf-8")
+            )
+
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; '
+                'filename="audio.wav"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(wav_bytes)
+        chunks.append(b"\r\n")
+
+        add_field("model", str(self.ecfg.get("model", "openai/gpt-transcribe")))
+        language = str(self.ecfg.get("language", "") or "").strip()
+        if language:
+            add_field("language", language)
+        prompt = str(self.ecfg.get("prompt", "") or "").strip()
+        if prompt:
+            add_field("prompt", prompt)
+        keyterms = self.ecfg.get("keyterms") or []
+        if isinstance(keyterms, str):
+            keyterms = [keyterms]
+        for term in keyterms:
+            term = str(term).strip()
+            if term:
+                add_field("keyterms", term)
+        add_field("response_format", "json")
+
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(chunks), boundary
+
+    def transcribe(self, wav_path: Path) -> str:
+        key = self._check_key()
+
+        try:
+            wav_bytes = Path(wav_path).read_bytes()
+        except OSError as exc:
+            raise EngineError(f"cannot read audio: {exc}") from exc
+
+        body, boundary = self._multipart(wav_bytes)
+        result = self.http().request(
+            "POST",
+            "/audio/transcriptions",
+            {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+                "X-Title": APP,
+            },
+            body,
+        )
+        if result.status >= 400:
+            raise _engine_http_error(result)
+
+        try:
+            data = json.loads(result.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EngineError("invalid JSON from OpenRouter") from exc
+
+        if not isinstance(data, dict) or "text" not in data:
+            raise EngineError("unexpected OpenRouter response")
+
+        self.mark_success()
+        return clean_text(str(data.get("text") or ""))
+
+
+class WhisperCppEngine:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.wcfg = cfg["engine"]["whisper_cpp"]
+        self._proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+        self._run_lock = threading.RLock()
+        self._gpu_warning = False
+
+    def binary(self) -> str | None:
+        env_bin = os.environ.get("VOICETYPE_WHISPER_BIN")
+        if env_bin and Path(env_bin).exists():
+            return env_bin
+        local = WHISPER_DIR / "bin" / "whisper-cli"
+        if local.exists():
+            return str(local)
+        for name in ("whisper-cli", "whisper-cpp", "whisper"):
+            found = shutil.which(name)
+            if found:
+                return found
+        return None
+
+    def model_path(self) -> Path:
+        return expand_path(self.wcfg.get("model", DEFAULT_MODEL))
+
+    def available(self) -> bool:
+        return bool(self.binary()) and self.model_path().exists()
+
+    def _env(self) -> dict:
+        env = os.environ.copy()
+        bin_dir = WHISPER_DIR / "bin"
+        lib = WHISPER_DIR / "lib"
+        lib64 = WHISPER_DIR / "lib64"
+        paths = [str(p) for p in (bin_dir, lib, lib64) if p.exists()]
+        if paths:
+            old = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = ":".join(paths + ([old] if old else []))
+        return env
+
+    def cancel(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _run(self, wav_path: Path, *, no_gpu: bool, verbose: bool,
+             no_vad: bool = False) -> tuple[str, str, bool]:
+        ensure_dirs()
+        binary = self.binary()
+        if not binary:
+            raise EngineError(
+                "whisper-cli not found; run install.sh or build-whisper.sh",
+                retryable=False,
+            )
+        model = self.model_path()
+        if not model.exists():
+            raise EngineError(
+                f"model missing: {model}; run install.sh to download it",
+                retryable=False,
+            )
+
+        tmpdir = Path(tempfile.mkdtemp(prefix="vt-whisper-", dir=str(RUNTIME_DIR)))
+        out_prefix = tmpdir / "out"
+        language = self.wcfg.get("language", "en") or "en"
+        threads = int(self.wcfg.get("threads", 6) or 6)
+        timeout = float(self.wcfg.get("timeout_seconds", 120) or 120)
+        use_gpu = bool(self.wcfg.get("use_gpu", True))
+        used_cpu = no_gpu or not use_gpu
+
+        cmd = [
+            binary,
+            "-m", str(model),
+            "-f", str(wav_path),
+            "-l", language,
+            "-t", str(threads),
+            "-nt",
+            "-otxt",
+            "-of", str(out_prefix),
+        ]
+        prompt = self.wcfg.get("prompt") or ""
+        if prompt:
+            cmd += ["--prompt", prompt]
+        if not verbose:
+            cmd.append("-np")
+        if bool(self.wcfg.get("suppress_nst", True)):
+            cmd.append("-sns")
+        nth = self.wcfg.get("no_speech_threshold")
+        if nth is not None:
+            cmd += ["-nth", str(nth)]
+        if not no_vad and bool(self.wcfg.get("vad", True)):
+            vad_model = expand_path(self.wcfg.get(
+                "vad_model", "~/.local/share/voicetype/models/ggml-silero-v6.2.0.bin"
+            ))
+            if vad_model.exists():
+                cmd += ["--vad", "-vm", str(vad_model),
+                        "-vt", str(self.wcfg.get("vad_threshold", 0.5))]
+            else:
+                LOGGER.debug("VAD model missing: %s", vad_model)
+        if used_cpu:
+            cmd.append("-ng")
+
+        self._run_lock.acquire()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env(),
+                text=True,
+            )
+            with self._proc_lock:
+                self._proc = proc
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                raise EngineError(f"whisper.cpp timed out after {timeout:.0f}s")
+            finally:
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._proc = None
+
+            rc = proc.returncode
+            if rc != 0:
+                detail = (stderr or stdout or "").strip().splitlines()
+                detail = " | ".join(detail[-4:])[:500]
+                # A GPU backend failure is common on older drivers. Retry on CPU once.
+                if not used_cpu and use_gpu:
+                    LOGGER.warning("whisper.cpp GPU run failed; retrying on CPU: %s", detail)
+                    self._gpu_warning = True
+                    text, cpu_stderr, _ = self._run(
+                        wav_path, no_gpu=True, verbose=verbose, no_vad=no_vad
+                    )
+                    return text, ((stderr or "") + "\n" + cpu_stderr), True
+                raise EngineError(f"whisper.cpp failed (exit {rc}): {detail}")
+
+            text_path = Path(str(out_prefix) + ".txt")
+            try:
+                text = text_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = stdout or ""
+            return clean_text(text), (stderr or ""), used_cpu
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            self._run_lock.release()
+
+    def has_speech(self, wav_path: Path) -> bool:
+        """Fast Silero VAD gate so silence never reaches an engine."""
+        if not bool(self.cfg["audio"].get("vad_gate", True)):
+            return True
+        binary = WHISPER_DIR / "bin" / "whisper-vad-speech-segments"
+        if not binary.exists():
+            found = shutil.which("whisper-vad-speech-segments")
+            if not found:
+                return True
+            binary = Path(found)
+        vad_model = expand_path(self.wcfg.get(
+            "vad_model", "~/.local/share/voicetype/models/ggml-silero-v6.2.0.bin"
+        ))
+        if not vad_model.exists():
+            return True
+        cmd = [
+            str(binary),
+            "-vm", str(vad_model),
+            "-f", str(wav_path),
+            "-vspd", str(int(self.cfg["audio"].get("vad_min_speech_ms", 200))),
+            "-np",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=30, env=self._env()
+            )
+        except Exception:  # noqa: BLE001 - fail open
+            LOGGER.debug("VAD gate failed", exc_info=True)
+            return True
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        match = re.search(r"Detected\s+(\d+)\s+speech segments", output, re.IGNORECASE)
+        if not match:
+            return True
+        count = int(match.group(1))
+        LOGGER.debug("VAD gate: %d speech segment(s)", count)
+        return count > 0
+
+    def transcribe(self, wav_path: Path) -> str:
+        text, _stderr, _used_cpu = self._run(wav_path, no_gpu=False, verbose=False)
+        return text
+
+    def probe(self) -> tuple[bool, str, float]:
+        """Run a tiny local inference and report (ok, backend, seconds)."""
+        ensure_dirs()
+        silence = RUNTIME_DIR / "probe.wav"
+        write_silence_wav(silence, 0.5)
+        started = time.time()
+        try:
+            _text, stderr, used_cpu = self._run(
+                silence, no_gpu=False, verbose=True, no_vad=True
+            )
+            backend = "CPU"
+            low = (stderr or "").lower()
+            if not used_cpu:
+                if "vulkan" in low:
+                    backend = "Vulkan"
+                elif "cuda" in low:
+                    backend = "CUDA"
+                elif "metal" in low:
+                    backend = "Metal"
+                elif "blas" in low:
+                    backend = "BLAS"
+            return True, backend, time.time() - started
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc), time.time() - started
+        finally:
+            try:
+                silence.unlink()
+            except OSError:
+                pass
+
+
+class Transcriber:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.deepgram = DeepgramEngine(cfg)
+        self.openrouter = OpenRouterEngine(cfg)
+        self.whisper = WhisperCppEngine(cfg)
+        self.engines = {
+            "deepgram": self.deepgram,
+            "openrouter": self.openrouter,
+            "whisper_cpp": self.whisper,
+        }
+
+    def engine_chain(self, force: str | None = None) -> list[str]:
+        if force:
+            return [force]
+        e = self.cfg["engine"]
+        chain = [str(e.get("primary", "deepgram"))]
+        if bool(e.get("fallback_enabled", True)):
+            fallback = e.get("fallback", ["whisper_cpp"])
+            if isinstance(fallback, str):
+                fallback = [fallback]
+            for name in fallback:
+                if name not in chain:
+                    chain.append(str(name))
+        return chain
+
+    def _has_speech(self, wav_path: Path, chain: list[str]) -> bool:
+        """Cheap peak gate first, then the Silero gate when it is worth it.
+
+        Cloud engines already handle normal speech well, and the Silero binary
+        costs ~100 ms.  ``vad_gate_cloud = auto`` therefore runs it only for
+        quiet/ambiguous clips; true silence is rejected by the peak check.
+        """
+        acfg = self.cfg["audio"]
+        if not bool(acfg.get("vad_gate", True)):
+            return True
+
+        peak = wav_peak(wav_path)
+        silence_peak = int(acfg.get("silence_peak", 100) or 0)
+        if peak < silence_peak:
+            LOGGER.info(
+                "fast VAD gate: peak=%d below silence threshold %d; no speech",
+                peak, silence_peak,
+            )
+            return False
+
+        first = chain[0] if chain else "whisper_cpp"
+        if first in CLOUD_ENGINES:
+            mode = str(acfg.get("vad_gate_cloud", "auto") or "auto").lower()
+            if mode == "never":
+                return True
+            if mode == "auto":
+                speech_peak = int(acfg.get("speech_peak", 4000) or 0)
+                if peak >= speech_peak:
+                    LOGGER.debug("fast VAD gate: peak=%d; skipping Silero", peak)
+                    return True
+        return self.whisper.has_speech(wav_path)
+
+    def transcribe(self, wav_path: Path, force: str | None = None):
+        """Return (text, engine_name, fallback_errors).
+
+        engine_name is None when the local VAD gate finds no speech.
+        """
+        chain = self.engine_chain(force)
+        if not self._has_speech(wav_path, chain):
+            LOGGER.info("VAD gate found no speech; skipping engines")
+            return "", None, []
+
+        errors: list[str] = []
+        for name in chain:
+            engine = self.engines.get(name)
+            if engine is None:
+                errors.append(f"{name}: unknown engine")
+                continue
+
+            label = getattr(engine, "label", ENGINE_LABELS.get(name, name))
+            if isinstance(engine, CloudEngine):
+                if not engine.configured():
+                    errors.append(f"{label}: API key not set")
+                    continue
+                remaining = engine.cooldown_remaining()
+                if remaining > 0:
+                    errors.append(f"{label}: cooling down for {remaining}s")
+                    continue
+
+            started = time.monotonic()
+            try:
+                text = engine.transcribe(wav_path)
+            except EngineError as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000
+                errors.append(f"{label}: {exc}")
+                if isinstance(engine, CloudEngine) and exc.cooldown:
+                    engine.cooldown_until = time.time() + engine.cooldown_seconds
+                    LOGGER.warning(
+                        "%s disabled for %ss: %s",
+                        label, engine.cooldown_seconds, exc,
+                    )
+                LOGGER.info("%s failed after %.0f ms: %s", label, elapsed_ms, exc)
+                continue
+
+            elapsed_ms = (time.monotonic() - started) * 1000
+            if not text:
+                errors.append(f"{label}: empty transcript")
+                LOGGER.info("%s returned no text after %.0f ms", label, elapsed_ms)
+                # An empty cloud result is usually silence.  Do not let local
+                # whisper invent a phrase from noise; ask the VAD first.
+                if isinstance(engine, CloudEngine) and not self.whisper.has_speech(wav_path):
+                    LOGGER.info(
+                        "%s returned no text and VAD found no speech; stopping",
+                        label,
+                    )
+                    return "", name, errors
+                continue
+            LOGGER.info("%s transcribed in %.0f ms", label, elapsed_ms)
+            return text, name, errors
+
+        if not errors:
+            errors.append("no transcription engine available")
+        raise EngineError("; ".join(errors))
+
+    def warm(self) -> None:
+        primary = str(self.cfg["engine"].get("primary", "deepgram"))
+        engine = self.engines.get(primary)
+        if isinstance(engine, CloudEngine):
+            engine.warm()
+
+    def close(self) -> None:
+        for engine in self.engines.values():
+            if isinstance(engine, CloudEngine):
+                engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Audio / typing
+# ---------------------------------------------------------------------------
+
+def wav_peak(path: Path) -> int:
+    """Return the peak 16-bit sample magnitude, or a large value on error."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return 1 << 30
+            frames = wf.readframes(wf.getnframes())
+    except (OSError, wave.Error, EOFError):
+        return 1 << 30
+    if not frames:
+        return 0
+    samples = array("h")
+    samples.frombytes(frames)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return 0
+    return max(max(samples), -min(samples))
+
+
+def write_silence_wav(path: Path, seconds: float = 0.5, rate: int = 16000) -> None:
+    ensure_dirs()
+    frames = b"\x00\x00" * max(1, int(rate * seconds))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(frames)
+
+
+def raw_to_wav(raw_path: Path, wav_path: Path, rate: int, channels: int) -> float:
+    try:
+        data = raw_path.read_bytes()
+    except OSError as exc:
+        raise EngineError(f"cannot read recording: {exc}") from exc
+    if len(data) % 2:
+        data = data[:-1]
+    if not data:
+        raise EngineError("no audio captured")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(data)
+    bytes_per_second = max(1, rate * channels * 2)
+    return len(data) / bytes_per_second
+
+
+class BluetoothProfileError(Exception):
+    pass
+
+
+def _pactl_json(args: list[str]) -> list | dict:
+    try:
+        proc = subprocess.run(
+            ["pactl", "-f", "json", *args],
+            capture_output=True, text=True, timeout=6,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BluetoothProfileError(f"pactl failed: {exc}") from exc
+    if proc.returncode != 0:
+        raise BluetoothProfileError(proc.stderr.strip() or f"pactl exited {proc.returncode}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise BluetoothProfileError("invalid pactl JSON") from exc
+
+
+def _bluetooth_card_from_source(source: str) -> str | None:
+    match = re.match(r"^bluez_input\.([0-9A-Fa-f:_]+?)(?:\.\d+)?$", source)
+    if not match:
+        return None
+    address = match.group(1).replace(":", "_").upper()
+    return f"bluez_card.{address}"
+
+
+def _find_card(card: str) -> dict | None:
+    cards = _pactl_json(["list", "cards"])
+    if isinstance(cards, list):
+        for info in cards:
+            if info.get("name") == card:
+                return info
+    return None
+
+
+def _set_card_profile(card: str, profile: str) -> None:
+    try:
+        proc = subprocess.run(
+            ["pactl", "set-card-profile", card, profile],
+            capture_output=True, text=True, timeout=6,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BluetoothProfileError(f"pactl set-card-profile failed: {exc}") from exc
+    if proc.returncode != 0:
+        raise BluetoothProfileError(
+            proc.stderr.strip() or f"could not switch {card} to {profile}"
+        )
+
+
+def _wait_card_profile(card: str, profile: str, timeout: float) -> bool:
+    deadline = time.time() + max(0.1, timeout)
+    while time.time() < deadline:
+        info = _find_card(card)
+        if info and info.get("active_profile") == profile:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _wait_bluetooth_source_ready(source: str, timeout: float) -> bool:
+    """Wait for the HFP source to expose its headset input port.
+
+    In A2DP the bluez_input node still exists as a placeholder with
+    active_port=None.  Opening it too early yields zero frames.
+    """
+    deadline = time.time() + max(0.1, timeout)
+    while time.time() < deadline:
+        try:
+            sources = _pactl_json(["list", "sources"])
+        except BluetoothProfileError:
+            return False
+        if isinstance(sources, list):
+            for info in sources:
+                name = str(info.get("name", ""))
+                if name == source or name.startswith(source + "."):
+                    port = info.get("active_port")
+                    if port and port not in ("unknown",):
+                        return True
+        time.sleep(0.1)
+    return False
+
+
+def _choose_a2dp_profile(profiles) -> str | None:
+    if not isinstance(profiles, dict):
+        return None
+    for candidate in ("a2dp-sink-sbc_xq", "a2dp-sink", "a2dp-sink-sbc"):
+        if candidate in profiles:
+            return candidate
+    for name in profiles:
+        if name.startswith("a2dp-sink"):
+            return name
+    return None
+
+
+def _bluetooth_source_names() -> list[str]:
+    try:
+        sources = _pactl_json(["list", "sources"])
+        if isinstance(sources, list):
+            return [str(s.get("name", "")) for s in sources if s.get("name")]
+    except BluetoothProfileError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["pactl", "list", "short", "sources"],
+            capture_output=True, text=True, timeout=6,
+        )
+        if proc.returncode == 0:
+            return [line.split("\t")[1] for line in proc.stdout.splitlines()
+                    if len(line.split("\t")) > 1]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def _resolve_bluetooth_source(source: str) -> str | None:
+    names = _bluetooth_source_names()
+    if source in names:
+        return source
+    for name in names:
+        if name.startswith(source + "."):
+            return name
+    card = _bluetooth_card_from_source(source)
+    if card:
+        address = card.removeprefix("bluez_card.").replace("_", ":")
+        prefix = f"bluez_input.{address}"
+        for name in names:
+            if name == prefix or name.startswith(prefix + "."):
+                return name
+    return None
+
+
+def _bluez_node_names(card: str) -> tuple[list[str], list[str]]:
+    """Return Bluetooth sink and source node names belonging to a bluez card."""
+    sinks: list[str] = []
+    sources: list[str] = []
+    for kind, bucket in (("sinks", sinks), ("sources", sources)):
+        try:
+            data = _pactl_json(["list", kind])
+        except BluetoothProfileError:
+            continue
+        if not isinstance(data, list):
+            continue
+        for info in data:
+            props = info.get("properties", {}) or {}
+            if props.get("device.name") != card:
+                continue
+            name = str(info.get("name", "") or "")
+            if name and not name.endswith(".monitor"):
+                bucket.append(name)
+    return sinks, sources
+
+
+def _ensure_card(card: str, timeout: float = 12.0, *,
+                 reconnect: bool = True, connect_timeout: float = 15.0) -> dict | None:
+    """Return card info, reconnecting the paired Bluetooth device if necessary."""
+    info = _find_card(card)
+    reconnected = False
+    if not info:
+        if not reconnect:
+            return None
+        address = card.removeprefix("bluez_card.").replace("_", ":")
+        try:
+            subprocess.run(
+                ["bluetoothctl", "connect", address],
+                capture_output=True, text=True, timeout=max(0.5, connect_timeout),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        reconnected = True
+
+    deadline = time.time() + max(0.5, timeout)
+    last = info
+    while time.time() < deadline:
+        info = _find_card(card)
+        if info:
+            last = info
+            if not reconnected:
+                return info
+            # A freshly connected card sits at profile "off" for a couple of
+            # seconds while A2DP negotiates.  Let it settle before switching
+            # to HFP, otherwise the post-recording restore races WirePlumber.
+            active = str(info.get("active_profile", "") or "")
+            if active and active != "off":
+                return info
+        time.sleep(0.3)
+    return last
+
+
+def _set_a2dp_profile(card: str, timeout: float = 4.0) -> str:
+    info = _find_card(card)
+    if not info:
+        raise BluetoothProfileError("Bluetooth card not found (headset disconnected?)")
+    active = str(info.get("active_profile", "") or "")
+    if active.startswith("a2dp-sink"):
+        return active
+    profiles = info.get("profiles", {}) or {}
+    target = _choose_a2dp_profile(profiles)
+    if not target:
+        raise BluetoothProfileError("no A2DP profile available")
+    _set_card_profile(card, target)
+    _wait_card_profile(card, target, timeout)
+    return target
+
+
+def _bluetooth_identity(cfg: dict) -> tuple[str, str, str]:
+    source = str(cfg["audio"].get("device", "") or "").strip()
+    card = _bluetooth_card_from_source(source)
+    if not card:
+        raise BluetoothProfileError(
+            "audio.device is not a bluez_input.* source; "
+            "switch the mic to the headset first"
+        )
+    address = card.removeprefix("bluez_card.").replace("_", ":")
+    return source, card, address
+
+
+def release_bluetooth(cfg: dict, mode: str = "off") -> dict:
+    """Give the headset back to the phone without restarting the daemon."""
+    if mode not in ("suspend", "off", "disconnect"):
+        raise BluetoothProfileError(f"unknown release mode: {mode}")
+
+    state = read_state() or {}
+    if state.get("state") in ("preparing", "recording"):
+        raise EngineError("recording in progress; stop it before releasing the headset")
+
+    _source, card, address = _bluetooth_identity(cfg)
+    info = _find_card(card)
+    if not info:
+        return {"ok": True, "released": mode, "note": "headset not connected"}
+
+    if mode == "suspend":
+        sinks, sources = _bluez_node_names(card)
+        for name in sinks:
+            subprocess.run(
+                ["pactl", "suspend-sink", name, "1"],
+                capture_output=True, text=True, timeout=6,
+            )
+        for name in sources:
+            subprocess.run(
+                ["pactl", "suspend-source", name, "1"],
+                capture_output=True, text=True, timeout=6,
+            )
+        return {
+            "ok": True,
+            "released": "suspend",
+            "sinks": sinks,
+            "sources": sources,
+        }
+
+    if mode == "off":
+        _set_card_profile(card, "off")
+        return {"ok": True, "released": "off", "card": card}
+
+    try:
+        proc = subprocess.run(
+            ["bluetoothctl", "disconnect", address],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BluetoothProfileError(f"bluetoothctl disconnect failed: {exc}") from exc
+    output = (proc.stdout or proc.stderr).strip()[:300]
+    return {"ok": True, "released": "disconnect", "address": address, "output": output}
+
+
+def claim_bluetooth(cfg: dict) -> dict:
+    """Reconnect/unsuspend the headset and restore its A2DP profile."""
+    _source, card, address = _bluetooth_identity(cfg)
+    info = _ensure_card(card)
+    if not info:
+        raise BluetoothProfileError(f"could not reconnect {address}")
+    profile = _set_a2dp_profile(card)
+    sinks, sources = _bluez_node_names(card)
+    for name in sinks:
+        subprocess.run(
+            ["pactl", "suspend-sink", name, "0"],
+            capture_output=True, text=True, timeout=6,
+        )
+    for name in sources:
+        subprocess.run(
+            ["pactl", "suspend-source", name, "0"],
+            capture_output=True, text=True, timeout=6,
+        )
+    return {
+        "ok": True,
+        "claimed": True,
+        "profile": profile,
+        "sinks": sinks,
+        "sources": sources,
+    }
+
+
+class Recorder:
+    # Bluetooth HFP switching is retained as an optional capture profile.  It
+    # is inactive while audio.device points at the internal mic; switch back
+    # with `voicetype mic headset` (and `voicetype mic internal` to return).
+    HFP_PROFILES = ("headset-head-unit", "headset-head-unit-cvsd")
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.acfg = cfg["audio"]
+        self.proc: subprocess.Popen | None = None
+        self.raw_fh = None
+        self.err_fh = None
+        self.started_at = 0.0
+        self.target_device = ""
+        self.fallback_used = False
+        self.fallback_reason = ""
+        self._lock = threading.RLock()
+        self._run_gen = 0
+        self._starting = False
+        self._bt_card: str | None = None
+        self._bt_saved_profile: str | None = None
+        self._bt_profile: str | None = None
+        self._bt_switched = False
+        self._restore_thread: threading.Thread | None = None
+
+    def available(self) -> bool:
+        return shutil.which("pw-record") is not None
+
+    @staticmethod
+    def _is_bluetooth_source(device: str) -> bool:
+        return device.startswith("bluez_input.")
+
+    def _default_internal_source(self) -> str:
+        try:
+            proc = subprocess.run(
+                ["pactl", "info"], capture_output=True, text=True, timeout=6
+            )
+            for line in proc.stdout.splitlines():
+                if line.startswith("Default Source:"):
+                    name = line.split(":", 1)[1].strip()
+                    if name and not name.startswith("bluez_input.") \
+                            and not name.endswith(".monitor"):
+                        return name
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return ""
+
+    def _resolve_internal_device(self) -> str:
+        """Pick the best non-Bluetooth capture source that actually exists."""
+        names = [n for n in _bluetooth_source_names()
+                 if n and not n.startswith("bluez_input.") and not n.endswith(".monitor")]
+        candidates: list[str] = []
+        explicit = str(self.acfg.get("internal_device", "") or "").strip()
+        if explicit:
+            candidates.append(explicit)
+        default = self._default_internal_source()
+        if default:
+            candidates.append(default)
+        candidates.extend(n for n in names if n.startswith("alsa_input."))
+        seen: set[str] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate in names:
+                return candidate
+        return ""
+
+    def _use_internal_fallback(self, reason: str) -> None:
+        if not bool(self.acfg.get("bluetooth_fallback_internal", True)):
+            raise EngineError(f"Bluetooth mic unavailable: {reason}")
+        fallback = self._resolve_internal_device()
+        if not fallback:
+            raise EngineError(
+                f"Bluetooth mic unavailable and no internal fallback: {reason}"
+            )
+        self.target_device = fallback
+        self.fallback_used = True
+        self.fallback_reason = reason
+        LOGGER.info("using internal mic fallback (%s): %s", reason, fallback)
+
+    def _aborted(self, gen: int | None) -> bool:
+        if gen is None:
+            return False
+        with self._lock:
+            return gen != self._run_gen
+
+    def _switch_to_hfp(self, source: str, reconnect: bool = True,
+                       gen: int | None = None) -> None:
+        card = _bluetooth_card_from_source(source)
+        if not card:
+            raise BluetoothProfileError(f"cannot derive Bluetooth card from {source}")
+        switch_timeout = float(self.acfg.get("bluetooth_switch_timeout", 4.0))
+        info = _ensure_card(
+            card,
+            timeout=switch_timeout,
+            reconnect=reconnect,
+            connect_timeout=float(self.acfg.get("bluetooth_connect_timeout", 5.0)),
+        )
+        if not info:
+            raise BluetoothProfileError("Bluetooth card not found (headset disconnected?)")
+        profiles = info.get("profiles", {}) or {}
+        active = str(info.get("active_profile", "") or "")
+
+        self._bt_card = card
+        self._bt_saved_profile = active
+        self._bt_switched = False
+
+        if active.startswith("headset-head-unit"):
+            self._bt_profile = active
+            # The card can come up directly in HFP after a reconnect. Mark it
+            # for restoration so a recording does not leave the headset there.
+            self._bt_switched = True
+            return
+
+        preferred = str(self.acfg.get("bluetooth_hfp_profile", "headset-head-unit") or "")
+        candidates: list[str] = []
+        for candidate in (preferred, "headset-head-unit", "headset-head-unit-cvsd"):
+            if candidate and candidate in profiles and candidate not in candidates:
+                candidates.append(candidate)
+        if not candidates:
+            raise BluetoothProfileError("no HFP/HSP profile available")
+
+        timeout = switch_timeout
+        errors: list[str] = []
+        for candidate in candidates:
+            if self._aborted(gen):
+                raise BluetoothProfileError("cancelled")
+            try:
+                self._bt_switched = True
+                _set_card_profile(card, candidate)
+                if _wait_card_profile(card, candidate, timeout):
+                    if _wait_bluetooth_source_ready(source, timeout):
+                        # The HFP source can report its port before frames flow.
+                        time.sleep(float(self.acfg.get("bluetooth_settle_seconds", 0.5)))
+                        self._bt_profile = candidate
+                        return
+                    errors.append(f"{candidate} source did not become ready")
+                    continue
+                errors.append(f"{candidate} did not become active")
+            except BluetoothProfileError as exc:
+                errors.append(str(exc))
+        raise BluetoothProfileError("; ".join(errors) or "HFP switch failed")
+
+    def _restore_profile(self) -> None:
+        with self._lock:
+            card = self._bt_card
+            switched = self._bt_switched
+            saved = self._bt_saved_profile
+            self._bt_card = None
+            self._bt_switched = False
+            self._bt_saved_profile = None
+            self._bt_profile = None
+        if not switched or not card:
+            return
+        target = None
+        try:
+            for _attempt in range(3):
+                info = _find_card(card)
+                if not info:
+                    return
+                profiles = info.get("profiles", {}) or {}
+                target = saved
+                if not target or target == "off" or target.startswith("headset-head-unit"):
+                    target = _choose_a2dp_profile(profiles) or target
+                if not target:
+                    return
+                active = str(info.get("active_profile", "") or "")
+                if active == target:
+                    LOGGER.info("restored Bluetooth profile: %s", target)
+                    return
+                _set_card_profile(card, target)
+                if _wait_card_profile(card, target, 1.0):
+                    # A freshly connected card can be overridden by
+                    # WirePlumber while profile negotiation finishes.
+                    time.sleep(0.4)
+                    info = _find_card(card)
+                    if info and info.get("active_profile") == target:
+                        LOGGER.info("restored Bluetooth profile: %s", target)
+                        return
+                time.sleep(0.4)
+            LOGGER.warning("could not confirm Bluetooth profile restore to %s", target)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("could not restore Bluetooth profile: %s", exc)
+            notify(
+                self.cfg,
+                "voicetype",
+                "Could not restore A2DP; check the Bluetooth profile",
+                "low",
+            )
+
+    def _start_restore(self) -> None:
+        """Restore A2DP in the background so it does not delay transcription."""
+        if not self._bt_switched and not self._bt_card:
+            return
+        thread = threading.Thread(target=self._restore_profile, daemon=True)
+        self._restore_thread = thread
+        thread.start()
+
+    def _join_restore(self, timeout: float = 10.0) -> None:
+        thread, self._restore_thread = self._restore_thread, None
+        if thread and thread.is_alive():
+            thread.join(timeout)
+            if thread.is_alive():
+                LOGGER.warning("Bluetooth profile restore is still running")
+
+    def _prepare_device(self, gen: int | None = None) -> None:
+        device = str(self.acfg.get("device", "") or "").strip()
+        self.target_device = device
+        self.fallback_used = False
+        self.fallback_reason = ""
+
+        if not self._is_bluetooth_source(device):
+            return
+        if not bool(self.acfg.get("bluetooth_switch", True)):
+            return
+
+        reconnect = bool(self.acfg.get("bluetooth_reconnect", False))
+        try:
+            card = _bluetooth_card_from_source(device)
+            info = _find_card(card) if card else None
+            if not info and not reconnect:
+                # The headset is off or out of range.  Do not spend seconds on
+                # bluetoothctl connect: record from the laptop mic right away.
+                self._use_internal_fallback("headset not connected")
+                return
+            if self._aborted(gen):
+                raise BluetoothProfileError("cancelled")
+            self._switch_to_hfp(device, reconnect=reconnect, gen=gen)
+            if self._aborted(gen):
+                raise BluetoothProfileError("cancelled")
+            resolved = _resolve_bluetooth_source(device)
+            if not resolved:
+                raise BluetoothProfileError("HFP source not found after profile switch")
+            self.target_device = resolved
+            LOGGER.info("Bluetooth HFP active (%s), source=%s",
+                        self._bt_profile, self.target_device)
+            return
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Bluetooth HFP switch failed: %s", exc)
+            self._restore_profile()
+            self._use_internal_fallback(str(exc))
+
+    def _teardown_recording(self) -> None:
+        """Stop the capture process without touching the Bluetooth profile."""
+        with self._lock:
+            proc = self.proc
+            self.proc = None
+            self._close_files()
+        if proc and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def start(self) -> int:
+        with self._lock:
+            if self.proc and self.proc.poll() is None:
+                return self._run_gen
+            if self._starting:
+                # Another attempt is still unwinding. Abandon it and wait for
+                # its cleanup instead of letting two recorders race.
+                self._run_gen += 1
+        deadline = time.time() + 10.0
+        while self._starting and time.time() < deadline:
+            time.sleep(0.02)
+        # A previous A2DP restore runs in the background after stop().  Let it
+        # finish before switching this recording's card to HFP.
+        self._join_restore()
+        with self._lock:
+            if self._starting:
+                raise EngineError("recorder is still starting")
+            self._run_gen += 1
+            gen = self._run_gen
+            self._starting = True
+            self._bt_card = None
+            self._bt_saved_profile = None
+            self._bt_profile = None
+            self._bt_switched = False
+        try:
+            ensure_dirs()
+            for path in (RAW_PATH, WAV_PATH):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            self._prepare_device(gen)
+            with self._lock:
+                canceled = gen != self._run_gen
+                if not canceled:
+                    self.raw_fh = open(RAW_PATH, "wb")
+                    self.err_fh = open(RUNTIME_DIR / "recorder.err", "wb")
+                    cmd = [
+                        "pw-record",
+                        "--raw",
+                        "--rate", str(int(self.acfg.get("sample_rate", 16000))),
+                        "--channels", str(int(self.acfg.get("channels", 1))),
+                        "--format", "s16",
+                    ]
+                    if self.target_device:
+                        cmd += ["--target", self.target_device]
+                    cmd.append("-")
+                    try:
+                        self.proc = subprocess.Popen(
+                            cmd,
+                            stdout=self.raw_fh,
+                            stderr=self.err_fh,
+                            start_new_session=True,
+                        )
+                    except Exception:
+                        self._close_files()
+                        raise
+                    self.started_at = time.time()
+            if canceled:
+                self._restore_profile()
+                return gen
+            # 20-30 ms is enough for an immediate exec/target failure.  Audio
+            # capture is already running; the old 200 ms wait only delayed the
+            # "recording" state and the Waybar cue.
+            time.sleep(0.03)
+            with self._lock:
+                proc = self.proc
+                canceled = gen != self._run_gen
+            if proc is None:
+                return gen
+            if canceled:
+                self._teardown_recording()
+                self._restore_profile()
+                return gen
+            if proc.poll() is not None:
+                detail = self._error_text()
+                self._teardown_recording()
+                raise EngineError(f"pw-record failed to start: {detail}")
+        except Exception:
+            self._teardown_recording()
+            self._restore_profile()
+            raise
+        finally:
+            with self._lock:
+                self._starting = False
+        return gen
+
+    def _error_text(self) -> str:
+        try:
+            self.err_fh.flush()
+        except Exception:
+            pass
+        try:
+            text = (RUNTIME_DIR / "recorder.err").read_text(errors="replace").strip()
+        except OSError:
+            text = ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        return " | ".join(lines[-3:])[:400] or "no error output"
+
+    def _close_files(self) -> None:
+        for fh in (self.raw_fh, self.err_fh):
+            try:
+                if fh:
+                    fh.close()
+            except Exception:
+                pass
+        self.raw_fh = None
+        self.err_fh = None
+
+    def stop(self) -> tuple[Path, float]:
+        with self._lock:
+            proc = self.proc
+            if not proc:
+                raise EngineError("not recording")
+            try:
+                tail_ms = float(self.acfg.get("stop_tail_ms", 0) or 0)
+                if tail_ms > 0 and proc.poll() is None:
+                    time.sleep(tail_ms / 1000.0)
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+            finally:
+                self._close_files()
+                self.proc = None
+
+            rate = int(self.acfg.get("sample_rate", 16000))
+            channels = int(self.acfg.get("channels", 1))
+            try:
+                duration = raw_to_wav(RAW_PATH, WAV_PATH, rate, channels)
+            finally:
+                # Restoring A2DP can take ~0.5-1 s.  Do it in parallel with
+                # transcription instead of blocking release-to-text.
+                self._start_restore()
+            return WAV_PATH, duration
+
+    def cancel(self, gen: int | None = None) -> None:
+        # Invalidate the capture generation first so an in-flight start() does
+        # not open a recorder after we return.  Only this generation's capture
+        # is affected; a newer recording is left alone.
+        with self._lock:
+            if gen is not None and gen != self._run_gen:
+                return
+            self._run_gen += 1
+            starting = self._starting
+        self._teardown_recording()
+        if not starting:
+            self._join_restore()
+            self._restore_profile()
+        for path in (RAW_PATH, WAV_PATH):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+# Window classes where a plain Ctrl+V does nothing. Hyprland reports the lower
+# case class from `hyprctl activewindow`; terminals expect Ctrl+Shift+V instead.
+TERMINAL_CLASSES = {
+    "kitty",
+    "alacritty",
+    "foot",
+    "wezterm",
+    "org.wezfurlong.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "konsole",
+    "org.gnome.terminal",
+    "gnome-terminal",
+    "xterm",
+    "urxvt",
+    "st",
+}
+
+# wl-copy forks before it owns the selection, so the paste keystroke can land
+# while the clipboard is still empty.
+PASTE_SETTLE_SECONDS = 0.05
+
+
+def active_window_class() -> str:
+    """Return the focused window's class, or "" when unavailable."""
+    if not shutil.which("hyprctl"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "-j", "activewindow"],
+            timeout=2,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    try:
+        data = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("class") or "").strip().lower()
+
+
+def combo_args(combo: str) -> list[str]:
+    """Translate "ctrl+shift+v" into wtype modifier/key arguments."""
+    parts = [part.strip().lower() for part in combo.split("+") if part.strip()]
+    if len(parts) < 2:
+        return []
+    args: list[str] = []
+    for mod in parts[:-1]:
+        args += ["-M", mod]
+    args += ["-k", parts[-1]]
+    for mod in reversed(parts[:-1]):
+        args += ["-m", mod]
+    return args
+
+
+def paste_key(cfg: dict) -> str:
+    if active_window_class() in TERMINAL_CLASSES:
+        configured = str(cfg["typing"].get("terminal_paste_key", "") or "").strip()
+        return configured or "ctrl+shift+v"
+    return "ctrl+v"
+
+
+def clipboard_type(text: str, cfg: dict, timeout: float) -> None:
+    """Put text on the clipboard and paste it in one shot.
+
+    The transcript is left on the clipboard on purpose: if the paste lands in
+    the wrong place, the text is still recoverable.
+    """
+    if not shutil.which("wl-copy"):
+        raise EngineError("wl-copy not found for clipboard paste")
+    if not shutil.which("wtype"):
+        raise EngineError("wtype not found for clipboard paste")
+    try:
+        # wl-copy forks, and the selection-owning child inherits our stderr.
+        # A pipe would never reach EOF and run() would block until timeout, so
+        # hand it a regular file instead (unlinked at creation, safe to share).
+        with tempfile.TemporaryFile() as err:
+            copy = subprocess.run(
+                ["wl-copy"], input=text.encode("utf-8"),
+                timeout=min(timeout, 5.0) if timeout > 0 else 5.0,
+                stdout=subprocess.DEVNULL, stderr=err,
+            )
+            err.seek(0)
+            copy_error = err.read().decode(errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise EngineError("wl-copy timed out") from exc
+    if copy.returncode != 0:
+        detail = f": {copy_error[:200]}" if copy_error else ""
+        raise EngineError(f"wl-copy failed (exit {copy.returncode}){detail}")
+
+    args = ["wtype"] + combo_args(paste_key(cfg))
+    if len(args) == 1:
+        raise EngineError("invalid paste shortcut")
+    last_error = ""
+    for _ in range(2):
+        time.sleep(PASTE_SETTLE_SECONDS)
+        try:
+            paste = subprocess.run(
+                args, timeout=timeout,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EngineError("clipboard paste timed out") from exc
+        if paste.returncode == 0:
+            return
+        last_error = paste.stderr.decode(errors="replace")[:200]
+    raise EngineError(f"wtype paste failed: {last_error}")
+
+
+def wtype_text(text: str, timeout: float) -> None:
+    try:
+        proc = subprocess.run(
+            ["wtype", "-"],
+            input=text.encode("utf-8"),
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise EngineError("wtype timed out") from exc
+    if proc.returncode != 0:
+        raise EngineError(f"wtype failed: {proc.stderr.decode(errors='replace')[:200]}")
+
+
+def type_text(text: str, cfg: dict) -> None:
+    text = text or ""
+    if cfg["typing"].get("append_space", True) and text and not text[-1:].isspace():
+        text += " "
+    if not text:
+        return
+    method = str(cfg["typing"].get("method", "paste")).strip().lower()
+    timeout = float(cfg["typing"].get("timeout_seconds", 30))
+    if method in ("paste", "clipboard"):
+        try:
+            clipboard_type(text, cfg, timeout)
+            return
+        except EngineError as exc:
+            if not shutil.which("wtype"):
+                raise
+            LOGGER.warning("%s; falling back to wtype", exc)
+            wtype_text(text, timeout)
+            return
+    if method == "auto":
+        min_chars = int(cfg["typing"].get("paste_min_chars", 40) or 0)
+        if len(text) >= min_chars and shutil.which("wl-copy") and shutil.which("wtype"):
+            try:
+                clipboard_type(text, cfg, timeout)
+                return
+            except EngineError as exc:
+                LOGGER.warning("%s; falling back to wtype", exc)
+    if not shutil.which("wtype"):
+        if method == "auto" and shutil.which("wl-copy"):
+            clipboard_type(text, cfg, timeout)
+            return
+        raise EngineError("wtype not found")
+    try:
+        wtype_text(text, timeout)
+        return
+    except EngineError as exc:
+        if method != "auto" or not shutil.which("wl-copy"):
+            raise
+        LOGGER.warning("%s; falling back to clipboard paste", exc)
+    clipboard_type(text, cfg, timeout)
+
+
+# ---------------------------------------------------------------------------
+# Daemon
+# ---------------------------------------------------------------------------
+
+class Daemon:
+    def __init__(self):
+        self.cfg = load_config()
+        self.transcriber = Transcriber(self.cfg)
+        self.recorder = Recorder(self.cfg)
+        self.state = "idle"
+        self.since = time.time()
+        self.started_at: float | None = None
+        self.last_engine: str | None = None
+        self.last_chars = 0
+        self.last_latency_ms: float | None = None
+        self.last_error: str | None = None
+        self.last_fallback_reason: str | None = None
+        self._lock = threading.RLock()
+        self._timer: threading.Timer | None = None
+        self._worker: threading.Thread | None = None
+        self._cancel = threading.Event()
+        self._prepare_cancel = threading.Event()
+        self._prepare_token = 0
+        self._shutdown = threading.Event()
+        self._server: socket.socket | None = None
+        self._session = 0
+        self._last_fallback_notify = 0.0
+        self._last_mic_fallback_notify = 0.0
+        self._lock_fh = None
+
+    # -- state --------------------------------------------------------------
+    def _engine_ready(self, name: str) -> bool:
+        if name == "deepgram":
+            return self.transcriber.deepgram.configured()
+        if name == "openrouter":
+            return self.transcriber.openrouter.configured()
+        if name == "whisper_cpp":
+            return self.transcriber.whisper.available()
+        return False
+
+    def _engine_flags(self) -> dict:
+        primary = str(self.cfg["engine"].get("primary", "deepgram"))
+        return {
+            "deepgram_configured": self.transcriber.deepgram.configured(),
+            "deepgram_cooldown": self.transcriber.deepgram.cooldown_remaining(),
+            "openrouter_configured": self.transcriber.openrouter.configured(),
+            "openrouter_cooldown": self.transcriber.openrouter.cooldown_remaining(),
+            "whisper_ready": self.transcriber.whisper.available(),
+            "primary": primary,
+            "primary_label": ENGINE_LABELS.get(primary, primary),
+            "primary_configured": self._engine_ready(primary),
+            "fallback": self.cfg["engine"].get("fallback", ["whisper_cpp"]),
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            data = {
+                "state": self.state,
+                "pid": os.getpid(),
+                "since": self.since,
+                "started_at": self.started_at,
+                "recording_seconds": (
+                    round(max(0.0, time.time() - self.started_at), 1)
+                    if self.state == "recording" and self.started_at
+                    else 0
+                ),
+                "last_engine": self.last_engine,
+                "last_chars": self.last_chars,
+                "last_latency_ms": self.last_latency_ms,
+                "last_error": self.last_error,
+                "last_fallback_reason": self.last_fallback_reason,
+                "audio_device": self.recorder.target_device,
+                "audio_fallback": self.recorder.fallback_used,
+                "audio_fallback_reason": self.recorder.fallback_reason,
+            }
+            data.update(self._engine_flags())
+            return data
+
+    def write_state(self) -> None:
+        atomic_write_json(STATE_PATH, self.snapshot())
+        signal_waybar(self.cfg)
+
+    def set_state(self, state: str, **fields) -> None:
+        with self._lock:
+            self.state = state
+            self.since = time.time()
+            for key, value in fields.items():
+                setattr(self, key, value)
+            if state != "recording":
+                self.started_at = None
+        self.write_state()
+
+    # -- recording ----------------------------------------------------------
+    def start_recording(self) -> dict:
+        with self._lock:
+            if self.state == "preparing":
+                return {"ok": False, "error": "already preparing"}
+            if self.state == "recording":
+                # Safety net for hold mode when the release event is missed:
+                # pressing the hold key again stops the recording.
+                return self.stop_recording(reason="start-while-recording")
+            if self.state == "transcribing":
+                return {"ok": False, "error": "busy transcribing"}
+            self._prepare_cancel.clear()
+            self._prepare_token += 1
+            token = self._prepare_token
+            self.state = "preparing"
+            self.since = time.time()
+            self.started_at = None
+            self.last_error = None
+            self.last_fallback_reason = None
+        self.write_state()
+
+        try:
+            gen = self.recorder.start()
+        except Exception as exc:  # noqa: BLE001
+            canceled = self._prepare_cancel.is_set()
+            with self._lock:
+                current = token == self._prepare_token and self.state == "preparing"
+            if not current:
+                # A newer command owns the recorder now; don't touch its state.
+                return {"ok": True, "state": self.state, "note": "superseded"}
+            self.recorder.cancel()
+            if canceled:
+                self.set_state("idle")
+                LOGGER.info("cancelled during HFP preparation")
+                return {"ok": True, "state": "idle", "note": "cancelled"}
+            self.set_state("error", last_error=str(exc))
+            notify(self.cfg, "voicetype error", f"Could not start recording: {exc}", "critical")
+            return {"ok": False, "error": str(exc)}
+
+        canceled = self._prepare_cancel.is_set()
+        with self._lock:
+            current = token == self._prepare_token and self.state == "preparing"
+            if current and not canceled:
+                self._session += 1
+                self._cancel.clear()
+                self.last_error = None
+                self.last_fallback_reason = None
+                self.last_latency_ms = None
+                self.started_at = time.time()
+                self.state = "recording"
+                self.since = time.time()
+                self._timer = threading.Timer(
+                    float(self.cfg["audio"].get("max_seconds", 600)),
+                    self._auto_stop,
+                )
+                self._timer.daemon = True
+                self._timer.start()
+        if not current:
+            # Superseded while starting; only this generation's capture is
+            # torn down, so a newer recording is untouched.
+            self.recorder.cancel(gen)
+            return {"ok": True, "state": self.state, "note": "superseded"}
+        if canceled:
+            self.recorder.cancel(gen)
+            self.set_state("idle")
+            LOGGER.info("cancelled during HFP preparation")
+            return {"ok": True, "state": "idle", "note": "cancelled"}
+
+        self.write_state()
+        if self.recorder.fallback_used:
+            self._notify_mic_fallback()
+        if self.cfg["ui"].get("notifications") == "all":
+            notify(self.cfg, "voicetype", "Listening…", "low")
+        return {"ok": True, "state": "recording"}
+
+    def _notify_mic_fallback(self) -> None:
+        now = time.time()
+        interval = float(self.cfg["ui"].get("fallback_notify_seconds", 300))
+        with self._lock:
+            if now - self._last_mic_fallback_notify < interval:
+                return
+            self._last_mic_fallback_notify = now
+        notify(
+            self.cfg,
+            "voicetype",
+            "Using internal mic\n" + (self.recorder.fallback_reason or "")[:300],
+            "low",
+        )
+
+    def _auto_stop(self) -> None:
+        with self._lock:
+            if self.state != "recording":
+                return
+        LOGGER.info("max recording duration reached")
+        self.stop_recording(reason="max duration")
+
+    def stop_recording(self, reason: str = "released") -> dict:
+        with self._lock:
+            if self.state == "preparing":
+                self._prepare_cancel.set()
+                preparing = True
+            elif self.state == "recording":
+                preparing = False
+            else:
+                return {"ok": False, "error": f"not recording (state={self.state})"}
+
+        if preparing:
+            self.recorder.cancel()
+            LOGGER.info("cancelled during HFP preparation")
+            # The start thread moves the state to idle once it has unwound.
+            return {"ok": True, "state": "preparing", "note": "cancelled before recording"}
+
+        with self._lock:
+            if self.state != "recording":
+                return {"ok": False, "error": f"not recording (state={self.state})"}
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            stop_started = time.monotonic()
+            try:
+                wav_path, duration = self.recorder.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = str(exc)
+                self.set_state("error", last_error=str(exc))
+                notify(self.cfg, "voicetype error", f"Recording failed: {exc}", "critical")
+                return {"ok": False, "error": str(exc)}
+
+            min_seconds = float(self.cfg["audio"].get("min_seconds", 0.3))
+            if duration < min_seconds:
+                LOGGER.info("discarding %.2fs recording (min %.2fs)", duration, min_seconds)
+                for path in (RAW_PATH, WAV_PATH):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                self.set_state("idle")
+                return {"ok": True, "state": "idle", "note": "too short"}
+
+            session = self._session
+            self.state = "transcribing"
+            self.since = time.time()
+            self.started_at = None
+        self.write_state()
+        LOGGER.info("transcribing %.2fs audio (%s)", duration, reason)
+        self._worker = threading.Thread(
+            target=self._process,
+            args=(session, wav_path, duration, stop_started),
+            daemon=True,
+        )
+        self._worker.start()
+        return {"ok": True, "state": "transcribing", "duration": round(duration, 2)}
+
+    def _process(
+        self, session: int, wav_path: Path, duration: float, stop_started: float
+    ) -> None:
+        try:
+            text, engine, errors = self.transcriber.transcribe(wav_path)
+        except Exception as exc:  # noqa: BLE001
+            if session != self._session or self._cancel.is_set():
+                return
+            message = str(exc)
+            LOGGER.error("transcription failed: %s", message)
+            self.last_latency_ms = round((time.monotonic() - stop_started) * 1000)
+            self.set_state("error", last_error=message)
+            notify(self.cfg, "voicetype error", message, "critical")
+            self._cleanup_audio()
+            return
+
+        if session != self._session or self._cancel.is_set():
+            LOGGER.info("transcription cancelled")
+            self._cleanup_audio()
+            return
+
+        if not text:
+            LOGGER.info("no speech detected (%.2fs)", duration)
+            if engine is None:
+                self.last_engine = None
+                self.last_fallback_reason = None
+            else:
+                self.last_engine = engine
+                self.last_fallback_reason = "; ".join(errors) if errors else None
+            self.last_chars = 0
+            self.last_error = None
+            self.last_latency_ms = round((time.monotonic() - stop_started) * 1000)
+            self.set_state("idle")
+            if self.cfg["ui"].get("notifications") == "all":
+                notify(self.cfg, "voicetype", "No speech detected", "low")
+            if engine is not None:
+                self._maybe_notify_fallback(errors, engine)
+            self._cleanup_audio()
+            return
+
+        paste_started = time.monotonic()
+        try:
+            type_text(text, self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.error("typing failed: %s", exc)
+            self.last_latency_ms = round((time.monotonic() - stop_started) * 1000)
+            self.set_state("error", last_error=f"Typing failed: {exc}")
+            notify(self.cfg, "voicetype error", f"Typing failed: {exc}", "critical")
+            self._cleanup_audio()
+            return
+        paste_ms = (time.monotonic() - paste_started) * 1000
+
+        self.last_engine = engine
+        self.last_chars = len(text)
+        self.last_error = None
+        self.last_fallback_reason = "; ".join(errors) if errors else None
+        self.last_latency_ms = round((time.monotonic() - stop_started) * 1000)
+        self.set_state("idle")
+        LOGGER.info(
+            "typed %d chars via %s (release→text %.0f ms, paste %.0f ms)",
+            len(text), engine, self.last_latency_ms, paste_ms,
+        )
+        if self.cfg["ui"].get("notifications") == "all":
+            engine_label = ENGINE_LABELS.get(engine, engine)
+            notify(self.cfg, "voicetype", f"Transcribed {len(text)} chars via {engine_label}", "low")
+        self._maybe_notify_fallback(errors, engine)
+        self._cleanup_audio()
+
+    def _maybe_notify_fallback(self, errors: list[str], engine: str) -> None:
+        if not errors or not self.cfg["ui"].get("show_fallback_notification", True):
+            return
+        # "key not set" is normal when the user has not configured a cloud key.
+        if all("key not set" in err for err in errors):
+            return
+        primary = str(self.cfg["engine"].get("primary", "deepgram"))
+        primary_label = ENGINE_LABELS.get(primary, primary)
+        used_label = ENGINE_LABELS.get(engine, engine)
+        now = time.time()
+        interval = float(self.cfg["ui"].get("fallback_notify_seconds", 300))
+        with self._lock:
+            if now - self._last_fallback_notify < interval:
+                return
+            self._last_fallback_notify = now
+        notify(
+            self.cfg,
+            "voicetype",
+            f"{primary_label} unavailable; used {used_label}\n"
+            + "; ".join(errors)[:300],
+            "low",
+        )
+
+    def _cleanup_audio(self) -> None:
+        for path in (RAW_PATH, WAV_PATH):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def cancel(self) -> dict:
+        with self._lock:
+            self._session += 1
+            self._cancel.set()
+            self._prepare_cancel.set()
+            self._prepare_token += 1
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            self.recorder.cancel()
+            self.transcriber.whisper.cancel()
+            self._cleanup_audio()
+            self.last_error = None
+            self.set_state("idle")
+        LOGGER.info("cancelled")
+        return {"ok": True, "state": "idle"}
+
+    # -- commands -----------------------------------------------------------
+    def handle(self, cmd: str) -> dict:
+        if cmd == "start":
+            return self.start_recording()
+        if cmd == "stop":
+            return self.stop_recording()
+        if cmd == "toggle":
+            with self._lock:
+                state = self.state
+            if state in ("recording", "preparing"):
+                return self.stop_recording(reason="toggle")
+            return self.start_recording()
+        if cmd == "cancel":
+            return self.cancel()
+        if cmd == "status":
+            return {"ok": True, "state": self.snapshot()}
+        if cmd == "reset-engine":
+            self.transcriber.deepgram.reset()
+            self.transcriber.openrouter.reset()
+            self.write_state()
+            return {"ok": True}
+        if cmd == "shutdown":
+            self._shutdown.set()
+            return {"ok": True}
+        return {"ok": False, "error": f"unknown command: {cmd}"}
+
+    # -- server -------------------------------------------------------------
+    def _acquire_lock(self) -> bool:
+        ensure_dirs()
+        self._lock_fh = open(LOCK_PATH, "w", encoding="utf-8")
+        try:
+            fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        self._lock_fh.write(str(os.getpid()))
+        self._lock_fh.flush()
+        return True
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(3)
+            data = b""
+            while b"\n" not in data and len(data) < 8192:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            try:
+                request = json.loads(data.decode("utf-8").strip() or "{}")
+                cmd = str(request.get("cmd", ""))
+            except json.JSONDecodeError:
+                response = {"ok": False, "error": "invalid JSON"}
+            else:
+                try:
+                    response = self.handle(cmd)
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.exception("command failed: %s", cmd)
+                    response = {"ok": False, "error": str(exc)}
+            conn.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            LOGGER.debug("connection error", exc_info=True)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _prewarm(self) -> None:
+        try:
+            ok, backend, elapsed = self.transcriber.whisper.probe()
+            LOGGER.info("local engine prewarm: backend=%s ok=%s elapsed=%.2fs",
+                        backend, ok, elapsed)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("local engine prewarm failed", exc_info=True)
+
+    def _prewarm_cloud(self) -> None:
+        primary = str(self.cfg["engine"].get("primary", "deepgram"))
+        engine = self.transcriber.engines.get(primary)
+        if not isinstance(engine, CloudEngine) or not engine.configured():
+            return
+        try:
+            engine.warm()
+            LOGGER.info("cloud connection warmed (%s)", engine.label)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("cloud connection prewarm failed", exc_info=True)
+
+    def run(self) -> int:
+        setup_logging(foreground=True)
+        if not self._acquire_lock():
+            print("voicetype daemon is already running", file=sys.stderr)
+            return 0
+        ensure_dirs()
+        try:
+            for path in (SOCKET_PATH, PID_PATH):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+            os.chmod(PID_PATH, 0o600)
+
+            self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._server.bind(str(SOCKET_PATH))
+            os.chmod(SOCKET_PATH, 0o600)
+            self._server.listen(8)
+            self._server.settimeout(0.5)
+
+            def _stop(_signum, _frame):
+                self._shutdown.set()
+
+            signal.signal(signal.SIGTERM, _stop)
+            signal.signal(signal.SIGINT, _stop)
+
+            self.state = "idle"
+            self.since = time.time()
+            self.last_engine = None
+            self.last_error = None
+            self.write_state()
+            LOGGER.info("daemon started pid=%s", os.getpid())
+            print(f"voicetype daemon running (pid {os.getpid()})", file=sys.stderr, flush=True)
+            if bool(self.cfg["engine"]["whisper_cpp"].get("prewarm", True)):
+                threading.Thread(target=self._prewarm, daemon=True).start()
+            threading.Thread(target=self._prewarm_cloud, daemon=True).start()
+
+            while not self._shutdown.is_set():
+                try:
+                    conn, _ = self._server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+        finally:
+            self.shutdown()
+        return 0
+
+    def shutdown(self) -> None:
+        self._shutdown.set()
+        with self._lock:
+            self._session += 1
+            self._cancel.set()
+            self._prepare_cancel.set()
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            self.recorder.cancel()
+            self.transcriber.whisper.cancel()
+        if self._server:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            self._server = None
+        own_pid = str(os.getpid())
+        try:
+            pid_text = PID_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            pid_text = ""
+        if pid_text == own_pid:
+            for path in (SOCKET_PATH, PID_PATH, STATE_PATH):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        else:
+            # A replacement daemon may already own these paths.  Never delete
+            # its socket/PID/state from the old process.
+            LOGGER.warning("not removing runtime files owned by another daemon")
+        if self._lock_fh:
+            try:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+        LOGGER.info("daemon stopped")
+
+
+# ---------------------------------------------------------------------------
+# Client / CLI helpers
+# ---------------------------------------------------------------------------
+
+def spawn_daemon() -> None:
+    script = os.path.abspath(__file__)
+    subprocess.Popen(
+        [sys.executable, script, "daemon"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=os.environ.copy(),
+    )
+
+
+def send_command(cmd: str, *, autostart: bool = True,
+                 timeout: float | None = None) -> dict:
+    """Send one command to the daemon.
+
+    ``timeout`` is the read timeout.  Recording commands may legitimately
+    block while a Bluetooth profile switch completes, so they get longer than
+    the quick status commands.  A command is never replayed: retrying after
+    the request was sent would turn a slow ``toggle`` into two toggles and
+    cancel the recording that just started.
+    """
+    if timeout is None:
+        timeout = 30.0 if cmd in ("start", "stop", "toggle") else 4.0
+    last_error: Exception | None = None
+    for attempt in range(2):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sent = False
+        try:
+            sock.settimeout(2.0)
+            sock.connect(str(SOCKET_PATH))
+            sock.settimeout(timeout)
+            sock.sendall((json.dumps({"cmd": cmd}) + "\n").encode("utf-8"))
+            sent = True
+            data = b""
+            while b"\n" not in data:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            if not data:
+                raise ConnectionError("empty response from daemon")
+            return json.loads(data.decode("utf-8"))
+        except (OSError, ConnectionError, json.JSONDecodeError) as exc:
+            last_error = exc
+            connect_failed = not sent
+            timed_out = isinstance(exc, (TimeoutError, socket.timeout))
+            if attempt == 0 and autostart and connect_failed and not timed_out:
+                spawn_daemon()
+                deadline = time.time() + 4.0
+                while time.time() < deadline:
+                    if SOCKET_PATH.exists():
+                        try:
+                            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            probe.settimeout(0.5)
+                            probe.connect(str(SOCKET_PATH))
+                            probe.close()
+                            break
+                        except OSError:
+                            pass
+                    time.sleep(0.1)
+                continue
+            break
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    raise RuntimeError(f"cannot talk to voicetype daemon: {last_error}")
+
+
+def read_state() -> dict | None:
+    return read_json(STATE_PATH)
+
+
+def _state_engine_ready(state: dict, name: str) -> bool:
+    if name == "deepgram":
+        return bool(state.get("deepgram_configured"))
+    if name == "openrouter":
+        return bool(state.get("openrouter_configured"))
+    if name == "whisper_cpp":
+        return bool(state.get("whisper_ready"))
+    return False
+
+
+def _state_engine_cooldown(state: dict, name: str) -> int:
+    if name == "deepgram":
+        return int(state.get("deepgram_cooldown", 0) or 0)
+    if name == "openrouter":
+        return int(state.get("openrouter_cooldown", 0) or 0)
+    return 0
+
+
+def _fallback_names(state: dict) -> list[str]:
+    fallback = state.get("fallback", ["whisper_cpp"])
+    if isinstance(fallback, str):
+        fallback = [fallback]
+    return [str(name) for name in fallback]
+
+
+def _engine_readiness_suffix(state: dict, name: str) -> str:
+    if _state_engine_ready(state, name):
+        return ""
+    return " (not ready)" if name == "whisper_cpp" else " (no key)"
+
+
+def waybar_payload(cfg: dict) -> dict:
+    if not daemon_alive():
+        return {
+            "text": "\U000f036d",
+            "class": "offline",
+            "tooltip": "voicetype daemon is not running\nRun: voicetype daemon",
+        }
+    state = read_state()
+    if not state:
+        return {
+            "text": "\U000f036d",
+            "class": "offline",
+            "tooltip": "voicetype state unavailable",
+        }
+
+    st = state.get("state", "idle")
+    last_engine = state.get("last_engine")
+    primary = str(state.get("primary", "deepgram"))
+    primary_label = ENGINE_LABELS.get(primary, primary)
+    primary_ready = bool(state.get("primary_configured"))
+    if "primary_configured" not in state:
+        primary_ready = _state_engine_ready(state, primary)
+    cooldown = _state_engine_cooldown(state, primary)
+
+    if st == "preparing":
+        text = "\U000f036c"
+        klass = "preparing"
+        if state.get("audio_fallback"):
+            head = "Headset not connected — using internal mic"
+        else:
+            head = "Switching headset to HFP…"
+    elif st == "recording":
+        text = "\U000f036c"
+        klass = "recording"
+        head = "Recording… release to transcribe"
+    elif st == "transcribing":
+        text = "⋯"
+        klass = "transcribing"
+        head = "Transcribing…"
+    elif st == "error":
+        text = "\U000f036d"
+        klass = "error"
+        head = "Error"
+    else:
+        text = "\U000f036c"
+        if last_engine and last_engine != primary:
+            klass = "fallback"
+        elif not primary_ready:
+            klass = "fallback"
+        else:
+            klass = "idle"
+        head = "Voice typing — idle"
+
+    fallbacks = ", ".join(
+        ENGINE_LABELS.get(name, name) + _engine_readiness_suffix(state, name)
+        for name in _fallback_names(state)
+    ) or "none"
+
+    primary_suffix = ""
+    if primary in CLOUD_ENGINES:
+        primary_suffix = " (key set)" if primary_ready else " (no key)"
+
+    lines = [
+        head,
+        "Toggle ALT+Space · Hold F9",
+        "Primary: " + primary_label + primary_suffix,
+        "Fallback: " + fallbacks,
+    ]
+    if state.get("audio_device"):
+        lines.append("Mic: " + str(state["audio_device"]))
+    if state.get("audio_fallback"):
+        lines.append("Mic fallback: " + str(state.get("audio_fallback_reason", ""))[:300])
+    if cooldown:
+        lines.append(f"{primary_label} cooldown: {cooldown}s")
+    if state.get("last_error"):
+        lines.append("Last error: " + str(state["last_error"])[:300])
+    if last_engine:
+        label = ENGINE_LABELS.get(last_engine, last_engine)
+        line = f"Last: {label} · {state.get('last_chars', 0)} chars"
+        if state.get("last_latency_ms") is not None:
+            line += f" · {state['last_latency_ms']:.0f} ms"
+        lines.append(line)
+    if state.get("last_fallback_reason"):
+        lines.append("Fallback: " + str(state["last_fallback_reason"])[:300])
+
+    return {"text": text, "class": klass, "tooltip": "\n".join(lines)}
+
+
+def status_text(state: dict) -> str:
+    lines = [
+        f"state: {state.get('state')}",
+        f"daemon: running (pid {state.get('pid')})",
+    ]
+    primary = str(state.get("primary", "deepgram"))
+    primary_label = ENGINE_LABELS.get(primary, primary)
+    primary_ready = bool(state.get("primary_configured"))
+    if "primary_configured" not in state:
+        primary_ready = _state_engine_ready(state, primary)
+    suffix = ""
+    if primary in CLOUD_ENGINES:
+        suffix = " (key set)" if primary_ready else " (no key)"
+    lines.append("primary: " + primary_label + suffix)
+    fallbacks = ", ".join(
+        ENGINE_LABELS.get(name, name) + _engine_readiness_suffix(state, name)
+        for name in _fallback_names(state)
+    ) or "none"
+    lines.append("fallback: " + fallbacks)
+    if state.get("audio_device"):
+        lines.append(f"mic: {state['audio_device']}")
+    if state.get("audio_fallback"):
+        lines.append(
+            "mic fallback: internal (" + str(state.get("audio_fallback_reason", ""))[:300] + ")"
+        )
+    cooldown = _state_engine_cooldown(state, primary)
+    if cooldown:
+        lines.append(f"{primary_label} cooldown: {cooldown}s")
+    if state.get("last_engine"):
+        line = (
+            f"last engine: {ENGINE_LABELS.get(state['last_engine'], state['last_engine'])}"
+            f" ({state.get('last_chars', 0)} chars)"
+        )
+        if state.get("last_latency_ms") is not None:
+            line += f" · {state['last_latency_ms']:.0f} ms"
+        lines.append(line)
+    if state.get("last_fallback_reason"):
+        lines.append(f"last fallback reason: {state['last_fallback_reason']}")
+    if state.get("last_error"):
+        lines.append(f"last error: {state['last_error']}")
+    return "\n".join(lines)
+
+
+def cmd_daemon(args) -> int:
+    if args.replace:
+        try:
+            send_command("shutdown", autostart=False)
+        except Exception:
+            pass
+        wait_for_daemon_exit(10.0)
+    daemon = Daemon()
+    return daemon.run()
+
+
+def cmd_control(cmd: str) -> int:
+    deadline = time.time() + 0.6 if cmd == "stop" else 0.0
+    while True:
+        try:
+            response = send_command(cmd)
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc), file=sys.stderr)
+            return 1
+        if response.get("ok"):
+            print(json.dumps(response, ensure_ascii=False))
+            return 0
+        error = str(response.get("error", "command failed"))
+        # A quick tap can make "stop" arrive before the daemon has processed
+        # the matching "start". Retry briefly instead of leaving it recording.
+        if cmd == "stop" and "not recording" in error and time.time() < deadline:
+            time.sleep(0.05)
+            continue
+        print(error, file=sys.stderr)
+        return 1
+
+
+def cmd_release(args) -> int:
+    cfg = load_config()
+    try:
+        result = release_bluetooth(cfg, args.mode)
+    except Exception as exc:  # noqa: BLE001
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_claim(_args) -> int:
+    cfg = load_config()
+    try:
+        result = claim_bluetooth(cfg)
+    except Exception as exc:  # noqa: BLE001
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def record_for(seconds: float, cfg: dict) -> Path:
+    recorder = Recorder(cfg)
+    recorder.start()
+    print(f"Recording {seconds:.1f}s…", file=sys.stderr)
+    try:
+        time.sleep(max(0.1, seconds))
+    finally:
+        wav_path, duration = recorder.stop()
+    print(f"Captured {duration:.1f}s", file=sys.stderr)
+    return wav_path
+
+
+def cmd_test(args) -> int:
+    cfg = load_config()
+    try:
+        wav_path = record_for(float(args.seconds), cfg)
+    except Exception as exc:  # noqa: BLE001
+        print(f"recording failed: {exc}", file=sys.stderr)
+        return 1
+    transcriber = Transcriber(cfg)
+    started = time.monotonic()
+    try:
+        text, engine, errors = transcriber.transcribe(wav_path, force=args.engine)
+    except Exception as exc:  # noqa: BLE001
+        print(f"transcription failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        elapsed_ms = (time.monotonic() - started) * 1000
+        transcriber.close()
+        for path in (RAW_PATH, WAV_PATH):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    if engine:
+        print(f"engine: {ENGINE_LABELS.get(engine, engine)} ({elapsed_ms:.0f} ms)")
+    if errors:
+        print("fallback errors: " + "; ".join(errors), file=sys.stderr)
+    print(text if text else "(no speech detected)")
+    return 0
+
+
+def cmd_transcribe(args) -> int:
+    cfg = load_config()
+    path = Path(args.file).expanduser()
+    if not path.exists():
+        print(f"file not found: {path}", file=sys.stderr)
+        return 1
+    transcriber = Transcriber(cfg)
+    started = time.monotonic()
+    try:
+        text, engine, errors = transcriber.transcribe(path, force=args.engine)
+    except Exception as exc:  # noqa: BLE001
+        print(f"transcription failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        elapsed_ms = (time.monotonic() - started) * 1000
+        transcriber.close()
+    if engine:
+        print(f"engine: {ENGINE_LABELS.get(engine, engine)} ({elapsed_ms:.0f} ms)")
+    if errors:
+        print("fallback errors: " + "; ".join(errors), file=sys.stderr)
+    print(text if text else "(no speech detected)")
+    return 0
+
+
+def cmd_status(args) -> int:
+    if not daemon_alive():
+        if args.json:
+            print(json.dumps({"state": "offline", "daemon": False}, ensure_ascii=False))
+        else:
+            print("state: offline")
+            print("daemon: not running")
+        return 0
+    state = read_state()
+    if not state:
+        print("daemon is running but state is unavailable", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+    else:
+        print(status_text(state))
+    return 0
+
+
+def cmd_waybar(_args) -> int:
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = copy.deepcopy(DEFAULTS)
+    print(json.dumps(waybar_payload(cfg), ensure_ascii=False))
+    return 0
+
+
+def _key_engine(cfg: dict, name: str):
+    if name == "deepgram":
+        return DeepgramEngine(cfg)
+    if name == "openrouter":
+        return OpenRouterEngine(cfg)
+    raise ValueError(f"unknown engine: {name}")
+
+
+def _key_file(cfg: dict, name: str) -> Path:
+    default = ENGINE_KEY_FILES.get(name, DEFAULT_KEY_FILE)
+    return expand_path(cfg["engine"][name].get("api_key_file", default))
+
+
+def cmd_key(args) -> int:
+    cfg = load_config()
+    action = args.action
+    requested = getattr(args, "engine", None)
+    if action == "status":
+        names = [requested] if requested else ["deepgram", "openrouter"]
+        for name in names:
+            engine = _key_engine(cfg, name)
+            key_file = _key_file(cfg, name)
+            label = ENGINE_LABELS.get(name, name)
+            print(f"{label} key: {engine.masked_key()}")
+            print(f"  key file: {key_file}")
+            print(f"  env override: {cfg['engine'][name].get('api_key_env', '')}")
+        primary = str(cfg["engine"].get("primary", "deepgram"))
+        print(f"primary: {ENGINE_LABELS.get(primary, primary)}")
+        return 0
+
+    primary = str(cfg["engine"].get("primary", "deepgram"))
+    default_name = primary if primary in CLOUD_ENGINES else "deepgram"
+    name = requested or default_name
+    label = ENGINE_LABELS.get(name, name)
+    key_file = _key_file(cfg, name)
+    if action == "set":
+        try:
+            key = getpass.getpass(f"{label} API key: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", file=sys.stderr)
+            return 1
+        if not key:
+            print("empty key; nothing changed", file=sys.stderr)
+            return 1
+        ensure_dirs()
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key + "\n")
+        os.chmod(key_file, 0o600)
+        try:
+            send_command("reset-engine", autostart=False)
+        except Exception:
+            pass
+        print(f"{label} key saved to {key_file}")
+        return 0
+    if action == "clear":
+        try:
+            key_file.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            send_command("reset-engine", autostart=False)
+        except Exception:
+            pass
+        print(f"{label} key cleared")
+        return 0
+    return 1
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value)
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def _replace_config_value(text: str, section: str, key: str, value) -> str:
+    """Set one key inside a TOML table, preserving comments and layout."""
+    lines = text.splitlines()
+    header = f"[{section}]"
+    in_section = False
+    section_start: int | None = None
+    section_end = len(lines)
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section:
+                section_end = i
+                break
+            in_section = stripped == header
+            if in_section:
+                section_start = i
+            continue
+        if not in_section:
+            continue
+        match = re.match(rf"^(\s*{re.escape(key)}\s*=\s*)(.*)$", line)
+        if not match:
+            continue
+        rest = match.group(2)
+        comment = ""
+        in_quote = False
+        escaped = False
+        for idx, char in enumerate(rest):
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                in_quote = not in_quote
+            elif char == "#" and not in_quote:
+                comment = rest[idx:]
+                break
+        new_line = f"{match.group(1)}{_toml_value(value)}"
+        if comment:
+            new_line += " " + comment
+        lines[i] = new_line
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+    if section_start is None:
+        if not text:
+            return f"[{section}]\n{key} = {_toml_value(value)}\n"
+        sep = "" if text.endswith("\n") else "\n"
+        return f"{text}{sep}\n[{section}]\n{key} = {_toml_value(value)}\n"
+
+    insert_at = section_end
+    while insert_at > section_start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines.insert(insert_at, f"{key} = {_toml_value(value)}")
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def _set_primary_in_config(text: str, name: str) -> str:
+    return _replace_config_value(text, "engine", "primary", name)
+
+
+def cmd_engine(args) -> int:
+    cfg = load_config()
+    current = str(cfg["engine"].get("primary", "deepgram"))
+    if not args.engine:
+        label = ENGINE_LABELS.get(current, current)
+        engine = _key_engine(cfg, current) if current in CLOUD_ENGINES else None
+        suffix = ""
+        if engine is not None:
+            suffix = " (key set)" if engine.configured() else " (no key)"
+        print(f"primary: {label}{suffix}")
+        return 0
+
+    name = args.engine
+    if name not in ENGINE_LABELS:
+        print(f"unknown engine: {name}", file=sys.stderr)
+        return 1
+    ensure_dirs()
+    if CONFIG_PATH.exists():
+        text = CONFIG_PATH.read_text(encoding="utf-8")
+        mode = os.stat(CONFIG_PATH).st_mode & 0o777
+    else:
+        text = ""
+        mode = 0o644
+    atomic_write_text(CONFIG_PATH, _set_primary_in_config(text, name), mode)
+    print(f"primary = {name}")
+
+    if name in CLOUD_ENGINES:
+        engine = _key_engine(cfg, name)
+        if not engine.configured():
+            label = ENGINE_LABELS.get(name, name)
+            print(
+                f"warning: {label} key not set; recordings will fall back to "
+                f"local whisper. Run: voicetype key set {name}",
+                file=sys.stderr,
+            )
+    return cmd_restart(None)
+
+
+def _find_internal_source(cfg: dict) -> str:
+    configured = str(cfg["audio"].get("internal_device", "") or "").strip()
+    names = _bluetooth_source_names()
+    if configured and (not names or configured in names):
+        return configured
+    recorder = Recorder(cfg)
+    resolved = recorder._resolve_internal_device()
+    if resolved:
+        return resolved
+    return recorder._default_internal_source()
+
+
+def _find_headset_source(cfg: dict) -> str:
+    configured = str(cfg["audio"].get("headset_device", "") or "").strip()
+    names = [name for name in _bluetooth_source_names()
+             if name.startswith("bluez_input.")]
+    if configured:
+        for name in names:
+            if name == configured or name.startswith(configured + "."):
+                return configured
+    return names[0] if names else ""
+
+
+def cmd_mic(args) -> int:
+    cfg = load_config()
+    acfg = cfg["audio"]
+    target = getattr(args, "target", None)
+    if not target:
+        device = str(acfg.get("device", "") or "").strip()
+        if device.startswith("bluez_input."):
+            mode = "headset"
+        elif not device:
+            mode = "default"
+        else:
+            mode = "internal"
+        suffix = f" ({device})" if device else ""
+        print(f"capture: {mode}{suffix}")
+        print(f"internal device: {acfg.get('internal_device') or '(auto)'}")
+        print(f"headset device: {acfg.get('headset_device') or '(auto)'}")
+        print(
+            "bluetooth switch: "
+            + ("on" if bool(acfg.get("bluetooth_switch", True)) else "off")
+        )
+        return 0
+
+    updates: dict = {}
+    if target == "internal":
+        internal = _find_internal_source(cfg)
+        if not internal:
+            print(
+                "no internal capture source found; set audio.internal_device",
+                file=sys.stderr,
+            )
+            return 1
+        # The internal mic is noisier; run the model VAD every time.  The
+        # headset profile below keeps the faster peak-only path for loud speech.
+        updates = {
+            "device": internal,
+            "bluetooth_switch": False,
+            "vad_gate_cloud": "always",
+        }
+        if not str(acfg.get("internal_device", "") or "").strip():
+            updates["internal_device"] = internal
+        print(f"capture: internal ({internal})")
+    elif target == "headset":
+        headset = _find_headset_source(cfg)
+        if not headset:
+            print(
+                "headset mic not connected; connect it or run: voicetype claim",
+                file=sys.stderr,
+            )
+            return 1
+        updates = {
+            "device": headset,
+            "bluetooth_switch": True,
+            "vad_gate_cloud": "auto",
+        }
+        if not str(acfg.get("headset_device", "") or "").strip():
+            updates["headset_device"] = headset
+        print(f"capture: headset ({headset})")
+    else:
+        print(f"unknown mic profile: {target}", file=sys.stderr)
+        return 1
+
+    ensure_dirs()
+    if CONFIG_PATH.exists():
+        text = CONFIG_PATH.read_text(encoding="utf-8")
+        mode = os.stat(CONFIG_PATH).st_mode & 0o777
+    else:
+        text = ""
+        mode = 0o644
+    for key, value in updates.items():
+        text = _replace_config_value(text, "audio", key, value)
+    atomic_write_text(CONFIG_PATH, text, mode)
+    return cmd_restart(None)
+
+
+def cmd_doctor(args) -> int:
+    cfg = load_config()
+    ok = True
+    local_ready = False
+    online_failed = False
+    config_failed = False
+    print(f"{APP} doctor")
+    print(f"python: {sys.version.split()[0]} ({sys.executable})")
+
+    def line(status: str, text: str) -> None:
+        nonlocal ok
+        print(f"[{status}] {text}")
+        if status == "fail":
+            ok = False
+
+    for name in ("pw-record", "wtype", "notify-send", "pactl", "wl-copy", "hyprctl"):
+        line("ok" if shutil.which(name) else "warn", f"{name}: {shutil.which(name) or 'missing'}")
+    trigger_tools = [name for name in ("nc", "ncat", "socat") if shutil.which(name)]
+    line(
+        "ok" if trigger_tools else "warn",
+        "hotkey transport: "
+        + (", ".join(trigger_tools) if trigger_tools else "none (Python client fallback)"),
+    )
+
+    whisper = WhisperCppEngine(cfg)
+    binary = whisper.binary()
+    model = whisper.model_path()
+    line("ok" if binary else "fail", f"whisper-cli: {binary or 'not found'}")
+    line("ok" if model.exists() else "fail", f"whisper model: {model}")
+    vad_model = expand_path(cfg["engine"]["whisper_cpp"].get(
+        "vad_model", "~/.local/share/voicetype/models/ggml-silero-v6.2.0.bin"
+    ))
+    line("ok" if vad_model.exists() else "warn", f"VAD model: {vad_model}")
+    if binary and model.exists():
+        probe_ok, backend, elapsed = whisper.probe()
+        if probe_ok:
+            local_ready = True
+            line("ok", f"local engine: {backend} ({elapsed:.2f}s)")
+        else:
+            line("fail", f"local engine: {backend}")
+
+    try:
+        info = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=5)
+        source = ""
+        for raw_line in info.stdout.splitlines():
+            if raw_line.startswith("Default Source:"):
+                source = raw_line.split(":", 1)[1].strip()
+        line("ok", f"default source: {source or 'unknown'}")
+        sources = subprocess.run(
+            ["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=5
+        ).stdout
+        configured = str(cfg["audio"].get("device", "") or "").strip()
+        if configured:
+            found = configured in sources
+            if found:
+                line("ok", f"audio device: {configured}")
+            elif configured.startswith("bluez_input."):
+                line("warn", f"audio device: {configured} (not found; will fall back to internal)")
+            else:
+                line("fail", f"audio device: {configured} (not found)")
+        elif source.startswith("bluez_input."):
+            line("warn", "audio device: default is a Bluetooth A2DP source; pin audio.device if recording is silent")
+    except Exception as exc:  # noqa: BLE001
+        line("warn", f"default source: {exc}")
+
+    mic_device = str(cfg["audio"].get("device", "") or "").strip()
+    if not mic_device:
+        mic_mode = "default source"
+    elif mic_device.startswith("bluez_input."):
+        mic_mode = "headset"
+    else:
+        mic_mode = "internal"
+    line(
+        "ok",
+        f"capture profile: {mic_mode}"
+        + (f" ({mic_device})" if mic_device else ""),
+    )
+    headset_device = str(cfg["audio"].get("headset_device", "") or "").strip()
+    if headset_device:
+        line("ok", f"headset standby: {headset_device}")
+
+    configured = str(cfg["audio"].get("device", "") or "").strip()
+    if configured.startswith("bluez_input."):
+        try:
+            card = _bluetooth_card_from_source(configured)
+            cards = _pactl_json(["list", "cards"])
+            info = None
+            if isinstance(cards, list):
+                info = next((c for c in cards if c.get("name") == card), None)
+            if not info:
+                line("warn", f"bluetooth: card {card or '?'} not found (headset disconnected?)")
+                line("warn", "bluetooth mic: will fall back to internal")
+            else:
+                active = str(info.get("active_profile", "") or "")
+                profiles = info.get("profiles", {}) or {}
+                hfp = [p for p in profiles if p.startswith("headset-head-unit")]
+                line("ok", f"bluetooth: connected, active profile {active}")
+                line("ok" if hfp else "warn",
+                     "bluetooth HFP: " + (", ".join(hfp) if hfp else "none available"))
+                if bool(cfg["audio"].get("bluetooth_switch", True)):
+                    line("ok", "bluetooth mic: automatic HFP switching enabled")
+                else:
+                    line("warn", "bluetooth mic: automatic HFP switching disabled")
+                names = _bluetooth_source_names()
+                src_found = configured in names or any(
+                    n.startswith(configured + ".") for n in names
+                )
+                if active.startswith("headset-head-unit"):
+                    line("ok", f"bluetooth source: {configured}")
+                elif src_found:
+                    line("ok", "bluetooth source: present (switches to HFP while recording)")
+                else:
+                    line("warn", "bluetooth source: not present; will fall back to internal")
+                internal = str(cfg["audio"].get("internal_device", "") or "").strip()
+                if internal:
+                    sources_text = subprocess.run(
+                        ["pactl", "list", "short", "sources"],
+                        capture_output=True, text=True, timeout=5,
+                    ).stdout
+                    found = internal in sources_text
+                    line("ok" if found else "warn",
+                         f"internal fallback: {internal}" + ("" if found else " (not found)"))
+                else:
+                    line("warn", "internal fallback: not configured")
+        except Exception as exc:  # noqa: BLE001
+            line("warn", f"bluetooth: {exc}")
+
+    primary = str(cfg["engine"].get("primary", "deepgram"))
+    cloud_engines = {
+        "deepgram": DeepgramEngine(cfg),
+        "openrouter": OpenRouterEngine(cfg),
+    }
+    cloud_ready = {"deepgram": False, "openrouter": False}
+    for name, engine in cloud_engines.items():
+        label = ENGINE_LABELS.get(name, name)
+        if engine.configured():
+            cloud_ready[name] = True
+            line("ok", f"{label} key: {engine.masked_key()}")
+            if name == "openrouter":
+                line("ok", f"{label} model: {engine.ecfg.get('model')}")
+                line("ok", f"{label} endpoint: {engine.ecfg.get('base_url')}")
+        else:
+            marker = " (primary)" if name == primary else ""
+            line("warn", f"{label} key: not set{marker}")
+
+    if args.online:
+        if primary in cloud_engines:
+            targets = [primary]
+        else:
+            targets = [name for name in ("deepgram", "openrouter") if cloud_ready[name]]
+        for name in targets:
+            label = ENGINE_LABELS.get(name, name)
+            if not cloud_ready[name]:
+                line("warn", f"{label} online: skipped (no key)")
+                continue
+            silence = RUNTIME_DIR / f"doctor-{name}-silence.wav"
+            write_silence_wav(silence, 0.5)
+            try:
+                cloud_engines[name].transcribe(silence)
+                line("ok", f"{label} online: request accepted")
+            except EngineError as exc:
+                cloud_ready[name] = False
+                online_failed = True
+                line("fail", f"{label} online: {exc}")
+            finally:
+                try:
+                    silence.unlink()
+                except OSError:
+                    pass
+
+    if daemon_alive():
+        line("ok", f"daemon: running (pid {PID_PATH.read_text().strip()})")
+    else:
+        line("warn", "daemon: not running (auto-starts on first shortcut)")
+
+    waybar_cfg = HOME / ".config" / "waybar" / "config"
+    try:
+        text = waybar_cfg.read_text(encoding="utf-8", errors="replace")
+        line("ok" if "custom/voicetype" in text else "warn",
+             "waybar: custom/voicetype " + ("configured" if "custom/voicetype" in text else "not configured"))
+    except OSError as exc:
+        line("warn", f"waybar config: {exc}")
+
+    def proc_path(comm: str) -> str | None:
+        try:
+            pids = subprocess.run(
+                ["pgrep", "-x", comm], capture_output=True, text=True, timeout=3
+            ).stdout.split()
+            if not pids:
+                return None
+            raw = Path(f"/proc/{pids[0]}/environ").read_bytes()
+            for item in raw.split(b"\0"):
+                if item.startswith(b"PATH="):
+                    return item[5:].decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    hypr = HOME / ".config" / "hypr" / "hyprland.conf"
+    hypr_text = ""
+    try:
+        hypr_text = hypr.read_text(encoding="utf-8", errors="replace")
+        binds_ok = "voicetype-trigger start" in hypr_text or "voicetype start" in hypr_text
+        line("ok" if binds_ok else "warn",
+             "hyprland: voicetype binds " + ("configured" if binds_ok else "not configured"))
+    except OSError as exc:
+        line("warn", f"hyprland config: {exc}")
+
+    hypr_path = proc_path("Hyprland")
+    if hypr_path is None:
+        line("warn", "hyprland path: Hyprland not running")
+    else:
+        abs_cmd = "/home/tomato/.local/bin/voicetype"
+        if abs_cmd in hypr_text:
+            line("ok" if Path(abs_cmd).exists() else "fail",
+                 "hyprland path: absolute voicetype path")
+            if not Path(abs_cmd).exists():
+                config_failed = True
+        elif "voicetype" in hypr_text:
+            found = shutil.which("voicetype", path=hypr_path)
+            line("ok" if found else "fail",
+                 "hyprland path: " + (found or "voicetype not found in Hyprland PATH"))
+            if not found:
+                config_failed = True
+        else:
+            line("warn", "hyprland path: no voicetype commands found")
+
+        exec_line = next(
+            (ln for ln in hypr_text.splitlines()
+             if ln.strip().startswith("exec-once") and "voicetype" in ln),
+            "",
+        )
+        if exec_line and abs_cmd not in exec_line:
+            line("fail", "hyprland exec-once: use absolute voicetype path")
+            config_failed = True
+        elif exec_line:
+            line("ok", "hyprland exec-once: absolute voicetype path")
+
+    waybar_cfg = HOME / ".config" / "waybar" / "config"
+    waybar_text = ""
+    try:
+        waybar_text = waybar_cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        line("warn", f"waybar config: {exc}")
+
+    waybar_path = proc_path("waybar")
+    if waybar_path is None:
+        line("warn", "waybar path: waybar not running")
+    elif "/home/tomato/.local/bin/voicetype" in waybar_text:
+        line("ok" if Path("/home/tomato/.local/bin/voicetype").exists() else "fail",
+             "waybar path: absolute voicetype path")
+        if not Path("/home/tomato/.local/bin/voicetype").exists():
+            config_failed = True
+    elif re.search(r'"exec"\s*:\s*"voicetype waybar"', waybar_text):
+        found = shutil.which("voicetype", path=waybar_path)
+        line("ok" if found else "fail",
+             "waybar path: " + (found or "voicetype not found in Waybar PATH"))
+        if not found:
+            config_failed = True
+    else:
+        line("warn", "waybar path: no custom/voicetype exec found")
+
+    if online_failed or config_failed:
+        return 1
+    return 0 if (local_ready or any(cloud_ready.values())) else 1
+
+
+def cmd_restart(_args) -> int:
+    try:
+        send_command("shutdown", autostart=False)
+    except Exception:
+        pass
+    if not wait_for_daemon_exit(10.0):
+        # The old daemon is wedged; make sure it cannot own the runtime files
+        # after the replacement starts.
+        try:
+            pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        wait_for_daemon_exit(3.0)
+    spawn_daemon()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if daemon_alive():
+            print("voicetype daemon restarted")
+            return 0
+        time.sleep(0.1)
+    print("voicetype daemon did not start; check ~/.local/state/voicetype/daemon.log", file=sys.stderr)
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP,
+        description="Deepgram/OpenRouter voice typing for Hyprland/Waybar with local whisper.cpp fallback.",
+    )
+    parser.add_argument("--version", action="version", version=f"{APP} 1.0")
+    sub = parser.add_subparsers(dest="command")
+
+    for name, help_text in (
+        ("start", "start recording (used by hold-to-talk)"),
+        ("stop", "stop recording and transcribe (used by hold-to-talk release)"),
+        ("toggle", "toggle recording"),
+        ("cancel", "cancel recording/transcription"),
+    ):
+        sub.add_parser(name, help=help_text)
+
+    p_status = sub.add_parser("status", help="show daemon state")
+    p_status.add_argument("--json", action="store_true")
+
+    sub.add_parser("waybar", help="emit Waybar JSON for the custom module")
+    p_daemon = sub.add_parser("daemon", help="run the daemon in the foreground")
+    p_daemon.add_argument("--replace", action="store_true", help="replace a running daemon")
+
+    p_test = sub.add_parser("test", help="record and transcribe in the foreground")
+    p_test.add_argument("seconds", nargs="?", type=float, default=4.0)
+    p_test.add_argument("--engine", choices=sorted(ENGINE_LABELS), default=None)
+
+    p_tr = sub.add_parser("transcribe", help="transcribe an existing WAV file")
+    p_tr.add_argument("file")
+    p_tr.add_argument("--engine", choices=sorted(ENGINE_LABELS), default=None)
+
+    p_doc = sub.add_parser("doctor", help="check dependencies, mic, engines and integrations")
+    p_doc.add_argument(
+        "--online", action="store_true", help="make a tiny request to the active cloud engine"
+    )
+
+    p_key = sub.add_parser("key", help="manage cloud API keys")
+    p_key.add_argument("action", choices=("set", "status", "clear"))
+    p_key.add_argument(
+        "engine", nargs="?", choices=("deepgram", "openrouter"), default=None,
+        help="engine to manage (default: active cloud primary, else deepgram; status shows both)",
+    )
+
+    p_engine = sub.add_parser(
+        "engine", help="show or switch the primary transcription engine"
+    )
+    p_engine.add_argument("engine", nargs="?", choices=sorted(ENGINE_LABELS))
+
+    p_mic = sub.add_parser(
+        "mic", help="show or switch the capture microphone profile"
+    )
+    p_mic.add_argument("target", nargs="?", choices=("internal", "headset"))
+
+    p_release = sub.add_parser(
+        "release", help="release the Bluetooth headset for the phone"
+    )
+    p_release.add_argument(
+        "mode", nargs="?", choices=("suspend", "off", "disconnect"),
+        default="off",
+    )
+    sub.add_parser("claim", help="reconnect/restore the headset for laptop audio")
+
+    sub.add_parser("restart", help="restart the daemon")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    if args.command in ("start", "stop", "toggle", "cancel"):
+        return cmd_control(args.command)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "waybar":
+        return cmd_waybar(args)
+    if args.command == "daemon":
+        return cmd_daemon(args)
+    if args.command == "test":
+        return cmd_test(args)
+    if args.command == "transcribe":
+        return cmd_transcribe(args)
+    if args.command == "doctor":
+        return cmd_doctor(args)
+    if args.command == "key":
+        return cmd_key(args)
+    if args.command == "engine":
+        return cmd_engine(args)
+    if args.command == "mic":
+        return cmd_mic(args)
+    if args.command == "release":
+        return cmd_release(args)
+    if args.command == "claim":
+        return cmd_claim(args)
+    if args.command == "restart":
+        return cmd_restart(args)
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    except BrokenPipeError:
+        raise SystemExit(0)
