@@ -7,15 +7,17 @@ Hold a key, speak, release: the transcript is pasted into the focused window in
 one shot, and left on the clipboard so it is never lost.
 
 ```
-record → Deepgram nova-3 or OpenRouter openai/gpt-transcribe (REST)
+record → Deepgram nova-3 (live WebSocket) or OpenRouter (REST)
            ├─ success → paste text (clipboard + Ctrl+V)
-           └─ failure → local whisper.cpp + Vulkan → paste text
-                          └─ both failed → Waybar error + notification
+           ├─ 10 s timeout/failure → local whisper.cpp + Vulkan → paste text
+           └─ both failed → Waybar error + notification
 ```
 
-The daemon and cloud TLS connection are kept warm. The microphone stream
-exists only while the hotkey is held. Hotkeys use a ~5 ms shell client
-(`voicetype-trigger`) instead of starting Python on every key event.
+Deepgram audio is streamed as raw linear16 PCM over WebSocket while you speak,
+so only the tail of the utterance is finalized after release. The daemon and
+cloud TLS connection are kept warm. The microphone stream exists only while
+the hotkey is held. Hotkeys use a ~5 ms shell client (`voicetype-trigger`)
+instead of starting Python on every key event.
 
 ## Features
 
@@ -244,7 +246,8 @@ model = "nova-3"
 language = "en"
 smart_format = true
 punctuate = true
-timeout_seconds = 15
+streaming = true           # live WebSocket while recording; false = REST upload
+timeout_seconds = 10       # then fall back to local whisper.cpp
 api_key_file = "~/.config/voicetype/deepgram.key"
 api_key_env = "DEEPGRAM_API_KEY"
 

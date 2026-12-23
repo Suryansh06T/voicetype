@@ -13,6 +13,7 @@ No third-party Python packages are required.
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import fcntl
 import getpass
@@ -22,11 +23,13 @@ import json
 import logging
 import logging.handlers
 import os
+import queue
 import re
 import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,7 +76,8 @@ DEFAULTS = {
             "language": "en",
             "smart_format": True,
             "punctuate": True,
-            "timeout_seconds": 15,
+            "streaming": True,
+            "timeout_seconds": 10,
             "api_key_file": "~/.config/voicetype/deepgram.key",
             "api_key_env": "DEEPGRAM_API_KEY",
         },
@@ -670,11 +674,540 @@ class CloudEngine:
                 self._http = None
 
 
+class WebSocketClosed(Exception):
+    """The WebSocket peer closed the connection."""
+
+
+class _WebSocket:
+    """Minimal RFC 6455 client for streaming audio to Deepgram.
+
+    Only stdlib sockets are used.  Binary frames carry raw linear16 PCM;
+    text frames carry JSON control/results messages.
+    """
+
+    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, url: str, timeout: float, prefer_ipv4: bool = True):
+        parts = urllib.parse.urlsplit(url)
+        self.scheme = (parts.scheme or "wss").lower()
+        if self.scheme not in ("ws", "wss"):
+            raise EngineError(f"unsupported WebSocket scheme: {self.scheme}")
+        self.host = parts.hostname or ""
+        self.port = parts.port or (443 if self.scheme == "wss" else 80)
+        self.path = parts.path or "/"
+        if parts.query:
+            self.path += "?" + parts.query
+        self.timeout = float(timeout)
+        self.prefer_ipv4 = bool(prefer_ipv4)
+        self.sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._send_lock = threading.RLock()
+        self._closed = False
+        self._frag_opcode: int | None = None
+        self._frag_data = bytearray()
+
+    def _open_socket(self) -> socket.socket:
+        try:
+            if self.prefer_ipv4:
+                infos = socket.getaddrinfo(
+                    self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+                )
+            else:
+                infos = socket.getaddrinfo(
+                    self.host, self.port, 0, socket.SOCK_STREAM
+                )
+        except socket.gaierror as exc:
+            raise EngineError(f"network error: {exc}") from exc
+        last_exc: Exception | None = None
+        for family, socktype, proto, _canon, sockaddr in infos:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                last_exc = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        raise EngineError(f"network error: {last_exc}")
+
+    def connect(self, headers: dict[str, str]) -> None:
+        sock = self._open_socket()
+        try:
+            if self.scheme == "wss":
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(sock, server_hostname=self.host)
+                sock.settimeout(self.timeout)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        self.sock = sock
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        default_port = 443 if self.scheme == "wss" else 80
+        host_header = self.host if self.port == default_port else f"{self.host}:{self.port}"
+        lines = [
+            f"GET {self.path} HTTP/1.1",
+            f"Host: {host_header}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for name, value in headers.items():
+            lines.append(f"{name}: {value}")
+        try:
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EngineError(
+                        "network error: connection closed during WebSocket handshake"
+                    )
+                raw.extend(chunk)
+                if len(raw) > 65536:
+                    raise EngineError("invalid WebSocket handshake response")
+        except OSError as exc:
+            self.close()
+            raise EngineError(f"network error: {exc}") from exc
+        except Exception:
+            self.close()
+            raise
+
+        head, _, rest = bytes(raw).partition(b"\r\n\r\n")
+        self._buf.extend(rest)
+        header_lines = head.split(b"\r\n")
+        try:
+            status_text = header_lines[0].decode("latin-1")
+            status = int(status_text.split(" ", 2)[1])
+        except (IndexError, ValueError) as exc:
+            self.close()
+            raise EngineError("invalid WebSocket handshake response") from exc
+
+        response_headers: dict[str, str] = {}
+        for line in header_lines[1:]:
+            if b":" in line:
+                name, value = line.split(b":", 1)
+                response_headers[name.decode("latin-1").strip().lower()] = (
+                    value.decode("latin-1").strip()
+                )
+
+        if status != 101:
+            body = bytes(rest)
+            if not body:
+                try:
+                    sock.settimeout(0.5)
+                    body = sock.recv(4096)
+                except OSError:
+                    body = b""
+            message = _response_error_message(body.decode("utf-8", "replace"))
+            self.close()
+            cooldown = status in {401, 402, 403, 429}
+            raise EngineError(
+                f"HTTP {status}: {message}",
+                status=status,
+                cooldown=cooldown,
+                retryable=not cooldown,
+            )
+
+        expected = base64.b64encode(
+            hashlib.sha1((key + self.GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if response_headers.get("sec-websocket-accept") != expected:
+            self.close()
+            raise EngineError("invalid WebSocket handshake (bad accept key)")
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        with self._send_lock:
+            if self._closed or self.sock is None:
+                raise WebSocketClosed("WebSocket is closed")
+            length = len(payload)
+            header = bytearray([0x80 | opcode])
+            if length < 126:
+                header.append(0x80 | length)
+            elif length <= 0xFFFF:
+                header.append(0x80 | 126)
+                header.extend(struct.pack("!H", length))
+            else:
+                header.append(0x80 | 127)
+                header.extend(struct.pack("!Q", length))
+            mask = os.urandom(4)
+            header.extend(mask)
+            if length:
+                masked = bytearray(payload)
+                for index in range(length):
+                    masked[index] ^= mask[index & 3]
+                frame = bytes(header) + bytes(masked)
+            else:
+                frame = bytes(header)
+            try:
+                self.sock.settimeout(self.timeout)
+                self.sock.sendall(frame)
+            except OSError as exc:
+                raise EngineError(f"network error: {exc}") from exc
+
+    def send_binary(self, payload: bytes) -> None:
+        self._send_frame(0x2, payload)
+
+    def send_text(self, payload: str) -> None:
+        self._send_frame(0x1, payload.encode("utf-8"))
+
+    def _fill(self, check) -> None:
+        if self.sock is None or self._closed:
+            raise WebSocketClosed()
+        if check and check():
+            raise WebSocketClosed()
+        try:
+            self.sock.settimeout(0.25)
+            chunk = self.sock.recv(65536)
+        except (socket.timeout, TimeoutError, ssl.SSLWantReadError):
+            return
+        except (OSError, ssl.SSLError) as exc:
+            raise WebSocketClosed() from exc
+        if not chunk:
+            raise WebSocketClosed()
+        self._buf.extend(chunk)
+
+    def _parse_frame(self):
+        buf = self._buf
+        if len(buf) < 2:
+            return None
+        first, second = buf[0], buf[1]
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        offset = 2
+        if length == 126:
+            if len(buf) < offset + 2:
+                return None
+            length = struct.unpack("!H", bytes(buf[offset:offset + 2]))[0]
+            offset += 2
+        elif length == 127:
+            if len(buf) < offset + 8:
+                return None
+            length = struct.unpack("!Q", bytes(buf[offset:offset + 8]))[0]
+            offset += 8
+        mask = b""
+        if masked:
+            if len(buf) < offset + 4:
+                return None
+            mask = bytes(buf[offset:offset + 4])
+            offset += 4
+        if len(buf) < offset + length:
+            return None
+        payload = bytes(buf[offset:offset + length])
+        del buf[:offset + length]
+        if masked:
+            payload = bytes(
+                byte ^ mask[index & 3] for index, byte in enumerate(payload)
+            )
+        return fin, opcode, payload
+
+    def recv_message(self, check=None):
+        while True:
+            if self._closed and not self._buf:
+                raise WebSocketClosed()
+            frame = self._parse_frame()
+            if frame is not None:
+                fin, opcode, payload = frame
+                if opcode == 0x9:  # ping
+                    with self._send_lock:
+                        if not self._closed and self.sock is not None:
+                            try:
+                                self._send_frame(0xA, payload[:125])
+                            except (EngineError, WebSocketClosed):
+                                pass
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode == 0x8:  # close
+                    self.close()
+                    raise WebSocketClosed()
+                if opcode in (0x1, 0x2):
+                    self._frag_opcode = opcode
+                    self._frag_data = bytearray(payload)
+                    if fin:
+                        data = bytes(self._frag_data)
+                        frame_opcode = self._frag_opcode
+                        self._frag_opcode = None
+                        self._frag_data = bytearray()
+                        return frame_opcode, data
+                    continue
+                if opcode == 0x0:
+                    if self._frag_opcode is None:
+                        continue
+                    self._frag_data.extend(payload)
+                    if fin:
+                        data = bytes(self._frag_data)
+                        frame_opcode = self._frag_opcode
+                        self._frag_opcode = None
+                        self._frag_data = bytearray()
+                        return frame_opcode, data
+                    continue
+                continue
+            self._fill(check)
+
+    def close(self) -> None:
+        with self._send_lock:
+            if self._closed and self.sock is None:
+                return
+            sock = self.sock
+            self.sock = None
+            self._closed = True
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+def _proxy_for_url(scheme: str, host: str) -> bool:
+    try:
+        if urllib.request.proxy_bypass(host):
+            return False
+        proxies = urllib.request.getproxies()
+    except Exception:  # noqa: BLE001 - best effort, like WarmHTTP
+        return False
+    return bool(proxies.get(scheme) or proxies.get("all"))
+
+
+class _DeepgramStream:
+    """Live Deepgram session fed by the recorder while the user speaks."""
+
+    def __init__(self, engine, key: str, cfg: dict):
+        self.engine = engine
+        self.cfg = cfg
+        self.ecfg = engine.ecfg
+        self.key = key
+        self.timeout = float(engine.timeout)
+        self._queue: queue.Queue[bytes | None] = queue.Queue()
+        self._done = threading.Event()
+        self._stop_sent = threading.Event()
+        self._aborted = threading.Event()
+        self._finished = False
+        self._error: EngineError | None = None
+        self._abort_reason: str | None = None
+        self._segments: list[str] = []
+        self._segments_lock = threading.Lock()
+        self._ws: _WebSocket | None = None
+        self._sender: threading.Thread | None = None
+        self._receiver: threading.Thread | None = None
+
+    def start(self):
+        self._sender = threading.Thread(
+            target=self._send_loop, name="deepgram-sender", daemon=True
+        )
+        self._sender.start()
+        return self
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk or self._aborted.is_set() or self._finished:
+            return
+        self._queue.put(chunk)
+
+    def _url(self) -> str:
+        parts = urllib.parse.urlsplit(
+            str(self.ecfg.get("base_url") or "https://api.deepgram.com")
+        )
+        scheme = "wss" if (parts.scheme or "https").lower() in ("https", "wss") else "ws"
+        host = parts.hostname or "api.deepgram.com"
+        port = parts.port
+        netloc = host
+        if port:
+            netloc = f"{host}:{port}"
+        path = (parts.path.rstrip("/") or "") + "/v1/listen"
+        audio_cfg = self.cfg.get("audio", {})
+        params: dict[str, str] = {
+            "model": str(self.ecfg.get("model", "nova-3")),
+            "encoding": "linear16",
+            "sample_rate": str(int(audio_cfg.get("sample_rate", 16000))),
+            "channels": str(int(audio_cfg.get("channels", 1))),
+            "smart_format": str(bool(self.ecfg.get("smart_format", True))).lower(),
+            "punctuate": str(bool(self.ecfg.get("punctuate", True))).lower(),
+            "interim_results": "false",
+        }
+        language = self.ecfg.get("language")
+        if language:
+            params["language"] = str(language)
+        return urllib.parse.urlunsplit(
+            (scheme, netloc, path, urllib.parse.urlencode(params), "")
+        )
+
+    def _set_error(self, exc: Exception) -> None:
+        error = exc if isinstance(exc, EngineError) else EngineError(str(exc))
+        with self._segments_lock:
+            if self._error is None:
+                self._error = error
+        self._done.set()
+
+    def _send_loop(self) -> None:
+        ws: _WebSocket | None = None
+        receiver_started = False
+        try:
+            prefer_ipv4 = bool(self.cfg.get("http", {}).get("prefer_ipv4", True))
+            ws = _WebSocket(self._url(), self.timeout, prefer_ipv4=prefer_ipv4)
+            ws.connect({"Authorization": f"Token {self.key}"})
+            if self._aborted.is_set():
+                ws.close()
+                return
+            self._ws = ws
+            self._receiver = threading.Thread(
+                target=self._receive_loop,
+                args=(ws,),
+                name="deepgram-receiver",
+                daemon=True,
+            )
+            self._receiver.start()
+            receiver_started = True
+
+            while True:
+                chunk = self._queue.get()
+                if chunk is None:
+                    break
+                if self._aborted.is_set() or self._error is not None:
+                    return
+                ws.send_binary(chunk)
+
+            if self._aborted.is_set() or self._error is not None:
+                return
+            self._stop_sent.set()
+            ws.send_text(json.dumps({"type": "CloseStream"}))
+        except Exception as exc:  # noqa: BLE001
+            if not self._aborted.is_set():
+                self._set_error(exc)
+        finally:
+            if not receiver_started:
+                if ws is not None:
+                    ws.close()
+                if self._aborted.is_set():
+                    self._done.set()
+                elif self._error is not None:
+                    self._done.set()
+
+    def _receive_loop(self, ws: _WebSocket) -> None:
+        try:
+            while not self._aborted.is_set() and self._error is None:
+                message = ws.recv_message(
+                    check=lambda: self._aborted.is_set() or self._error is not None
+                )
+                if message is None:
+                    continue
+                opcode, payload = message
+                if opcode != 0x1:
+                    continue
+                try:
+                    data = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise EngineError("invalid JSON from Deepgram stream") from exc
+                if not isinstance(data, dict):
+                    continue
+                message_type = data.get("type")
+                if message_type == "Results":
+                    if data.get("is_final", True) is False:
+                        continue
+                    channel = data.get("channel") or {}
+                    alternatives = channel.get("alternatives") if isinstance(channel, dict) else None
+                    if not isinstance(alternatives, list) or not alternatives:
+                        continue
+                    alternative = alternatives[0] if isinstance(alternatives[0], dict) else {}
+                    transcript = str(alternative.get("transcript") or "")
+                    if transcript.strip():
+                        with self._segments_lock:
+                            self._segments.append(transcript)
+                elif message_type == "Metadata":
+                    if self._stop_sent.is_set():
+                        break
+                elif message_type == "Error":
+                    detail = (
+                        data.get("description")
+                        or data.get("message")
+                        or "Deepgram stream error"
+                    )
+                    raise EngineError(str(detail))
+        except WebSocketClosed:
+            if not self._aborted.is_set() and not self._stop_sent.is_set():
+                self._set_error(EngineError("Deepgram stream closed unexpectedly"))
+        except Exception as exc:  # noqa: BLE001
+            if not self._aborted.is_set():
+                self._set_error(exc)
+        finally:
+            ws.close()
+            self._done.set()
+
+    def finish(self, timeout: float | None = None) -> str:
+        if timeout is None:
+            timeout = self.timeout
+        timeout = max(0.1, float(timeout))
+        self._finished = True
+        self._queue.put(None)
+        if not self._done.wait(timeout):
+            reason = f"stream timed out after {timeout:g}s"
+            self.abort(reason)
+            raise EngineError(reason, cooldown=False, retryable=True)
+        if self._aborted.is_set():
+            raise EngineError(
+                self._abort_reason or "stream aborted",
+                cooldown=False,
+                retryable=False,
+            )
+        if self._error is not None:
+            raise self._error
+        with self._segments_lock:
+            transcript = " ".join(self._segments)
+        return clean_text(transcript)
+
+    def abort(self, reason: str | None = None) -> None:
+        if reason and self._abort_reason is None:
+            self._abort_reason = reason
+        self._aborted.set()
+        self._finished = True
+        try:
+            self._queue.put_nowait(None)
+        except Exception:  # noqa: BLE001
+            pass
+        ws = self._ws
+        if ws is not None:
+            ws.close()
+        self._done.set()
+
+
 class DeepgramEngine(CloudEngine):
     SECTION = "deepgram"
     LABEL = "Deepgram"
     DEFAULT_KEY = DEFAULT_KEY_FILE
     COOLDOWN_KEY = "deepgram_cooldown_seconds"
+
+    def streaming_enabled(self) -> bool:
+        return bool(self.ecfg.get("streaming", True))
+
+    def start_stream(self):
+        if not self.streaming_enabled():
+            return None
+        if not self.configured() or self.cooldown_remaining() > 0:
+            return None
+        try:
+            key = self._check_key()
+        except EngineError:
+            return None
+        parts = urllib.parse.urlsplit(
+            str(self.ecfg.get("base_url") or "https://api.deepgram.com")
+        )
+        ws_scheme = "wss" if (parts.scheme or "https").lower() in ("https", "wss") else "ws"
+        proxy_scheme = "https" if ws_scheme == "wss" else "http"
+        if _proxy_for_url(proxy_scheme, parts.hostname or ""):
+            LOGGER.debug("proxy detected; using Deepgram REST instead of streaming")
+            return None
+        return _DeepgramStream(self, key, self.cfg).start()
 
     def transcribe(self, wav_path: Path) -> str:
         key = self._check_key()
@@ -1091,12 +1624,15 @@ class Transcriber:
                     return True
         return self.whisper.has_speech(wav_path)
 
-    def transcribe(self, wav_path: Path, force: str | None = None):
+    def transcribe(self, wav_path: Path, force: str | None = None,
+                   skip: set[str] | tuple[str, ...] = ()):
         """Return (text, engine_name, fallback_errors).
 
         engine_name is None when the local VAD gate finds no speech.
         """
-        chain = self.engine_chain(force)
+        chain = [name for name in self.engine_chain(force) if name not in skip]
+        if not chain:
+            raise EngineError("no transcription engine available")
         if not self._has_speech(wav_path, chain):
             LOGGER.info("VAD gate found no speech; skipping engines")
             return "", None, []
@@ -1522,6 +2058,7 @@ class Recorder:
         self.proc: subprocess.Popen | None = None
         self.raw_fh = None
         self.err_fh = None
+        self._pump_thread: threading.Thread | None = None
         self.started_at = 0.0
         self.target_device = ""
         self.fallback_used = False
@@ -1753,12 +2290,42 @@ class Recorder:
             self._restore_profile()
             self._use_internal_fallback(str(exc))
 
+    def _pump_stdout(self, proc: subprocess.Popen, raw_fh, sink) -> None:
+        """Tee raw PCM from pw-record to the raw file and an optional sink."""
+        fd = proc.stdout.fileno() if proc.stdout is not None else -1
+        active_sink = sink
+        try:
+            while fd >= 0:
+                try:
+                    chunk = os.read(fd, 2048)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                try:
+                    raw_fh.write(chunk)
+                except Exception:  # noqa: BLE001
+                    break
+                if active_sink is not None:
+                    try:
+                        active_sink(chunk)
+                    except Exception:  # noqa: BLE001
+                        LOGGER.debug("audio stream sink failed", exc_info=True)
+                        active_sink = None
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def _teardown_recording(self) -> None:
         """Stop the capture process without touching the Bluetooth profile."""
         with self._lock:
             proc = self.proc
             self.proc = None
-            self._close_files()
+            pump = self._pump_thread
+            self._pump_thread = None
         if proc and proc.poll() is None:
             try:
                 proc.send_signal(signal.SIGTERM)
@@ -1772,8 +2339,18 @@ class Recorder:
                         proc.kill()
                     except Exception:
                         pass
+        if pump and pump.is_alive():
+            pump.join(timeout=1.5)
+            if pump.is_alive() and proc and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                pump.join(timeout=0.5)
+        with self._lock:
+            self._close_files()
 
-    def start(self) -> int:
+    def start(self, sink=None) -> int:
         with self._lock:
             if self.proc and self.proc.poll() is None:
                 return self._run_gen
@@ -1808,7 +2385,7 @@ class Recorder:
             with self._lock:
                 canceled = gen != self._run_gen
                 if not canceled:
-                    self.raw_fh = open(RAW_PATH, "wb")
+                    self.raw_fh = open(RAW_PATH, "wb", buffering=0)
                     self.err_fh = open(RUNTIME_DIR / "recorder.err", "wb")
                     cmd = [
                         "pw-record",
@@ -1820,16 +2397,31 @@ class Recorder:
                     if self.target_device:
                         cmd += ["--target", self.target_device]
                     cmd.append("-")
+                    # pw-record block-buffers stdout when it is a pipe (~128 ms
+                    # at 16 kHz mono).  Disable buffering so the live transcript
+                    # gets audio with ~20 ms granularity.
+                    stdbuf = shutil.which("stdbuf")
+                    if stdbuf:
+                        cmd = [stdbuf, "-o0"] + cmd
                     try:
                         self.proc = subprocess.Popen(
                             cmd,
-                            stdout=self.raw_fh,
+                            stdout=subprocess.PIPE,
                             stderr=self.err_fh,
                             start_new_session=True,
+                            bufsize=0,
                         )
                     except Exception:
                         self._close_files()
                         raise
+                    pump = threading.Thread(
+                        target=self._pump_stdout,
+                        args=(self.proc, self.raw_fh, sink),
+                        name="recorder-pump",
+                        daemon=True,
+                    )
+                    self._pump_thread = pump
+                    pump.start()
                     self.started_at = time.time()
             if canceled:
                 self._restore_profile()
@@ -1885,6 +2477,7 @@ class Recorder:
     def stop(self) -> tuple[Path, float]:
         with self._lock:
             proc = self.proc
+            pump = self._pump_thread
             if not proc:
                 raise EngineError("not recording")
             try:
@@ -1903,8 +2496,17 @@ class Recorder:
                         proc.kill()
                         proc.wait(timeout=1.0)
             finally:
-                self._close_files()
                 self.proc = None
+                self._pump_thread = None
+            if pump and pump.is_alive():
+                pump.join(timeout=2.0)
+                if pump.is_alive() and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    pump.join(timeout=0.5)
+            self._close_files()
 
             rate = int(self.acfg.get("sample_rate", 16000))
             channels = int(self.acfg.get("channels", 1))
@@ -2133,6 +2735,7 @@ class Daemon:
         self._shutdown = threading.Event()
         self._server: socket.socket | None = None
         self._session = 0
+        self._stream = None
         self._last_fallback_notify = 0.0
         self._last_mic_fallback_notify = 0.0
         self._lock_fh = None
@@ -2200,6 +2803,13 @@ class Daemon:
         self.write_state()
 
     # -- recording ----------------------------------------------------------
+    def _release_stream(self, stream) -> None:
+        if stream is None:
+            return
+        with self._lock:
+            if self._stream is stream:
+                self._stream = None
+
     def start_recording(self) -> dict:
         with self._lock:
             if self.state == "preparing":
@@ -2220,9 +2830,35 @@ class Daemon:
             self.last_fallback_reason = None
         self.write_state()
 
+        stream = None
+        primary = str(self.cfg["engine"].get("primary", "deepgram"))
+        if primary == "deepgram":
+            try:
+                stream = self.transcriber.deepgram.start_stream()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("could not start Deepgram stream: %s", exc)
+        if stream is not None:
+            with self._lock:
+                if (
+                    token == self._prepare_token
+                    and self.state == "preparing"
+                    and not self._prepare_cancel.is_set()
+                ):
+                    self._stream = stream
+                else:
+                    stale_stream, stream = stream, None
+                    stale_stream.abort()
+            if stream is not None:
+                LOGGER.info("Deepgram stream started")
+
         try:
-            gen = self.recorder.start()
+            gen = self.recorder.start(
+                sink=stream.feed if stream is not None else None
+            )
         except Exception as exc:  # noqa: BLE001
+            self._release_stream(stream)
+            if stream is not None:
+                stream.abort()
             canceled = self._prepare_cancel.is_set()
             with self._lock:
                 current = token == self._prepare_token and self.state == "preparing"
@@ -2260,9 +2896,15 @@ class Daemon:
             # Superseded while starting; only this generation's capture is
             # torn down, so a newer recording is untouched.
             self.recorder.cancel(gen)
+            self._release_stream(stream)
+            if stream is not None:
+                stream.abort()
             return {"ok": True, "state": self.state, "note": "superseded"}
         if canceled:
             self.recorder.cancel(gen)
+            self._release_stream(stream)
+            if stream is not None:
+                stream.abort()
             self.set_state("idle")
             LOGGER.info("cancelled during HFP preparation")
             return {"ok": True, "state": "idle", "note": "cancelled"}
@@ -2306,6 +2948,11 @@ class Daemon:
                 return {"ok": False, "error": f"not recording (state={self.state})"}
 
         if preparing:
+            with self._lock:
+                stream = self._stream
+                self._stream = None
+            if stream is not None:
+                stream.abort()
             self.recorder.cancel()
             LOGGER.info("cancelled during HFP preparation")
             # The start thread moves the state to idle once it has unwound.
@@ -2321,6 +2968,10 @@ class Daemon:
             try:
                 wav_path, duration = self.recorder.stop()
             except Exception as exc:  # noqa: BLE001
+                stream = self._stream
+                self._stream = None
+                if stream is not None:
+                    stream.abort()
                 self.last_error = str(exc)
                 self.set_state("error", last_error=str(exc))
                 notify(self.cfg, "voicetype error", f"Recording failed: {exc}", "critical")
@@ -2329,6 +2980,10 @@ class Daemon:
             min_seconds = float(self.cfg["audio"].get("min_seconds", 0.3))
             if duration < min_seconds:
                 LOGGER.info("discarding %.2fs recording (min %.2fs)", duration, min_seconds)
+                stream = self._stream
+                self._stream = None
+                if stream is not None:
+                    stream.abort()
                 for path in (RAW_PATH, WAV_PATH):
                     try:
                         path.unlink()
@@ -2338,6 +2993,7 @@ class Daemon:
                 return {"ok": True, "state": "idle", "note": "too short"}
 
             session = self._session
+            stream = self._stream
             self.state = "transcribing"
             self.since = time.time()
             self.started_at = None
@@ -2345,19 +3001,74 @@ class Daemon:
         LOGGER.info("transcribing %.2fs audio (%s)", duration, reason)
         self._worker = threading.Thread(
             target=self._process,
-            args=(session, wav_path, duration, stop_started),
+            args=(session, wav_path, duration, stop_started, stream),
             daemon=True,
         )
         self._worker.start()
         return {"ok": True, "state": "transcribing", "duration": round(duration, 2)}
 
+    def _run_transcription(self, wav_path: Path, stream=None):
+        errors: list[str] = []
+        stream_used = stream is not None
+        if stream is not None:
+            started = time.monotonic()
+            try:
+                text = stream.finish(timeout=self.transcriber.deepgram.timeout)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, EngineError) and exc.cooldown:
+                    self.transcriber.deepgram.cooldown_until = (
+                        time.time() + self.transcriber.deepgram.cooldown_seconds
+                    )
+                    LOGGER.warning(
+                        "Deepgram disabled for %ss: %s",
+                        self.transcriber.deepgram.cooldown_seconds,
+                        exc,
+                    )
+                message = str(exc)
+                errors.append(f"Deepgram: {message}")
+                LOGGER.info(
+                    "Deepgram stream failed after %.0f ms: %s",
+                    (time.monotonic() - started) * 1000,
+                    message,
+                )
+                if self._cancel.is_set():
+                    raise
+            else:
+                elapsed_ms = (time.monotonic() - started) * 1000
+                if text:
+                    self.transcriber.deepgram.mark_success()
+                    LOGGER.info("Deepgram stream transcribed in %.0f ms", elapsed_ms)
+                    return text, "deepgram", errors
+                LOGGER.info("Deepgram stream returned no text after %.0f ms", elapsed_ms)
+                if not self.transcriber._has_speech(wav_path, ["deepgram"]):
+                    LOGGER.info("Deepgram returned no text and VAD found no speech; stopping")
+                    return "", "deepgram", errors
+                errors.append("Deepgram: empty transcript")
+            finally:
+                stream.abort()
+
+        skip = {"deepgram"} if stream_used else set()
+        try:
+            text, engine, fallback_errors = self.transcriber.transcribe(
+                wav_path, skip=skip
+            )
+        except EngineError as exc:
+            if errors:
+                raise EngineError("; ".join(errors + [str(exc)])) from exc
+            raise
+        return text, engine, errors + list(fallback_errors)
+
     def _process(
-        self, session: int, wav_path: Path, duration: float, stop_started: float
+        self, session: int, wav_path: Path, duration: float, stop_started: float,
+        stream=None,
     ) -> None:
         try:
-            text, engine, errors = self.transcriber.transcribe(wav_path)
+            text, engine, errors = self._run_transcription(wav_path, stream)
         except Exception as exc:  # noqa: BLE001
+            self._release_stream(stream)
             if session != self._session or self._cancel.is_set():
+                LOGGER.info("transcription cancelled")
+                self._cleanup_audio()
                 return
             message = str(exc)
             LOGGER.error("transcription failed: %s", message)
@@ -2366,6 +3077,7 @@ class Daemon:
             notify(self.cfg, "voicetype error", message, "critical")
             self._cleanup_audio()
             return
+        self._release_stream(stream)
 
         if session != self._session or self._cancel.is_set():
             LOGGER.info("transcription cancelled")
@@ -2458,11 +3170,15 @@ class Daemon:
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
+            stream = self._stream
+            self._stream = None
             self.recorder.cancel()
             self.transcriber.whisper.cancel()
             self._cleanup_audio()
             self.last_error = None
             self.set_state("idle")
+        if stream is not None:
+            stream.abort()
         LOGGER.info("cancelled")
         return {"ok": True, "state": "idle"}
 
@@ -2611,8 +3327,12 @@ class Daemon:
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
+            stream = self._stream
+            self._stream = None
             self.recorder.cancel()
             self.transcriber.whisper.cancel()
+        if stream is not None:
+            stream.abort()
         if self._server:
             try:
                 self._server.close()
