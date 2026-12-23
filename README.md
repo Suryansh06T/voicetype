@@ -43,7 +43,7 @@ exists only while the hotkey is held. Hotkeys use a ~5 ms shell client
 ```bash
 git clone https://github.com/Suryansh06T/voicetype.git
 cd voicetype
-./install.sh
+bash install.sh
 ```
 
 The installer:
