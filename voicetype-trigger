@@ -1,0 +1,47 @@
+#!/bin/sh
+# Thin hotkey client for voicetype.
+#
+# Sending the command straight to the daemon's Unix socket avoids starting a
+# Python interpreter on every key press/release.  The Python CLI remains the
+# fallback (and is what auto-starts the daemon when it is not running).
+#
+# Only one transport is attempted, so a failed send is never replayed as a
+# second toggle/start.
+set -u
+
+cmd=${1:-}
+case "$cmd" in
+    start|stop|toggle|cancel|status) ;;
+    *)
+        echo "usage: voicetype-trigger start|stop|toggle|cancel|status" >&2
+        exit 2
+        ;;
+esac
+
+runtime=${XDG_RUNTIME_DIR:-/tmp/voicetype-$(id -u)}
+sock="$runtime/voicetype/daemon.sock"
+
+if [ -S "$sock" ]; then
+    # OpenBSD nc has the lowest startup cost.  Probe for -U so GNU netcat
+    # does not silently swallow the command.
+    if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -- '-U'; then
+        printf '{"cmd":"%s"}\n' "$cmd" | nc -U "$sock" >/dev/null 2>&1
+        exit $?
+    fi
+    if command -v ncat >/dev/null 2>&1; then
+        printf '{"cmd":"%s"}\n' "$cmd" | ncat -U "$sock" >/dev/null 2>&1
+        exit $?
+    fi
+    if command -v socat >/dev/null 2>&1; then
+        printf '{"cmd":"%s"}\n' "$cmd" | socat - "UNIX-CONNECT:$sock" >/dev/null 2>&1
+        exit $?
+    fi
+fi
+
+# No socket, or no usable transport: the Python client can auto-start the
+# daemon and reports errors.
+self="$(dirname "$0")/voicetype"
+if [ -x "$self" ]; then
+    exec "$self" "$cmd"
+fi
+exec voicetype "$cmd"

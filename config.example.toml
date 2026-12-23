@@ -1,0 +1,131 @@
+# voicetype configuration
+# Copy to ~/.config/voicetype/config.toml (install.sh does this for you).
+
+[engine]
+# "deepgram" (cloud, default), "openrouter" (OpenAI models via OpenRouter),
+# or "whisper_cpp" (local only). Switch with: voicetype engine <name>
+primary = "deepgram"
+# Engines tried in order when the primary fails.
+fallback = ["whisper_cpp"]
+fallback_enabled = true
+# After an auth/quota error, skip that cloud engine for this many seconds.
+deepgram_cooldown_seconds = 300
+openrouter_cooldown_seconds = 300
+
+[engine.deepgram]
+base_url = "https://api.deepgram.com"
+model = "nova-3"
+language = "en"
+smart_format = true
+punctuate = true
+timeout_seconds = 15
+api_key_file = "~/.config/voicetype/deepgram.key"
+# Environment variable checked before the key file.
+api_key_env = "DEEPGRAM_API_KEY"
+
+[engine.openrouter]
+# OpenAI models through OpenRouter's speech-to-text endpoint.
+# Use plain model IDs: OpenRouter's STT endpoint does not apply :nitro,
+# order, sort, or allow_fallbacks routing controls.
+#
+# Quality: openai/gpt-transcribe (default). Fast/cheap alternatives:
+# openai/whisper-large-v3-turbo, openai/gpt-4o-mini-transcribe.
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-transcribe"
+language = "en"
+# Optional context for names and technical terms.
+prompt = ""
+keyterms = []
+timeout_seconds = 60
+api_key_file = "~/.config/voicetype/openrouter.key"
+api_key_env = "OPENROUTER_API_KEY"
+
+[engine.whisper_cpp]
+# The local fallback. Use ggml-base.en.bin for speed or ggml-small.en.bin for accuracy.
+model = "~/.local/share/voicetype/models/ggml-base.en.bin"
+language = "en"
+threads = 6
+# Use the Vulkan backend when available; automatically retries on CPU if it fails.
+use_gpu = true
+# Run a tiny local inference at daemon startup so Vulkan pipelines are warm.
+prewarm = true
+# Reduce hallucinated non-speech labels such as [BLANK_AUDIO].
+suppress_nst = true
+no_speech_threshold = 0.6
+# Skip silence/noise with Silero VAD before transcription.
+vad = true
+vad_model = "~/.local/share/voicetype/models/ggml-silero-v6.2.0.bin"
+vad_threshold = 0.5
+# Optional Whisper prompt, e.g. "Names: Alice, Bob. Technical terms: Hyprland, Waybar."
+prompt = ""
+timeout_seconds = 120
+
+[audio]
+# Empty means the PipeWire default source. Set a node name to pin a device.
+# Example internal mic: device = "alsa_input.pci-0000_00_1f.3.analog-stereo"
+# Example Bluetooth headset mic: device = "bluez_input.<HEADPHONE_MAC>"
+device = ""
+# Used when the Bluetooth headset is disconnected or HFP switching fails.
+# Example: internal_device = "alsa_input.pci-0000_00_1f.3.analog-stereo"
+internal_device = ""
+# Optional Bluetooth source kept for `voicetype mic headset`. It is unused
+# while `device` points at the internal mic.
+# Example: headset_device = "bluez_input.<HEADPHONE_MAC>"
+headset_device = ""
+sample_rate = 16000
+channels = 1
+# Safety stop for toggle mode.
+max_seconds = 600
+# Recordings shorter than this are discarded.
+min_seconds = 0.3
+# Keep capturing briefly after key release so the last consonant is not clipped.
+# Set to 0 for the absolute minimum release-to-text latency.
+stop_tail_ms = 40
+# Silence gating. A cheap peak check always runs first. The Silero model gate
+# costs ~100 ms, so for cloud engines "auto" skips it for clearly loud speech
+# and still uses it for quiet/ambiguous clips. Modes: auto | always | never.
+# `voicetype mic internal` uses "always" because laptop mics are noisier;
+# `voicetype mic headset` restores "auto".
+vad_gate = true
+vad_gate_cloud = "auto"
+silence_peak = 100
+speech_peak = 4000
+vad_min_speech_ms = 200
+# Automatic Bluetooth HFP switching. Only used when device is a bluez_input.
+# `voicetype mic internal` turns this off; `voicetype mic headset` turns it on.
+bluetooth_switch = true
+bluetooth_hfp_profile = "headset-head-unit"
+bluetooth_switch_timeout = 4.0
+bluetooth_settle_seconds = 0.5
+bluetooth_fallback_internal = true
+# Try to reconnect a paired headset before each recording when it is not
+# connected. Off by default: an out-of-range headset would stall the start for
+# several seconds, so the internal mic is used immediately instead.
+bluetooth_reconnect = false
+# Timeout for that reconnect attempt (only used when bluetooth_reconnect = true).
+bluetooth_connect_timeout = 5.0
+
+[typing]
+# paste   = put the transcript on the clipboard and send one paste keystroke
+#           (fast, atomic; the transcript stays on the clipboard afterwards)
+# wtype   = synthesize every character (slow for long text, but works in any app)
+# auto    = paste when the text is at least paste_min_chars, else wtype
+method = "paste"
+paste_min_chars = 40
+# Terminals ignore Ctrl+V; use this shortcut when the focused window is one.
+terminal_paste_key = "ctrl+shift+v"
+append_space = true
+timeout_seconds = 30
+
+[ui]
+# all | errors | none
+notifications = "errors"
+# Waybar signal used to refresh the custom module instantly.
+waybar_signal = 8
+show_fallback_notification = true
+fallback_notify_seconds = 300
+
+[http]
+# Prefer IPv4 for cloud requests. Broken IPv6 routes (notably NAT64) can add
+# seconds to a request. Set false only on an IPv6-only network.
+prefer_ipv4 = true
