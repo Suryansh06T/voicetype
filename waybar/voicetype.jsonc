@@ -1,0 +1,18 @@
+// Add "custom/voicetype" to modules-right in ~/.config/waybar/config,
+// then add this module definition.
+//
+// Use an absolute path or $HOME/...: Waybar inherits Hyprland's minimal PATH
+// (the shell expands $HOME when Waybar runs the command).
+"custom/voicetype": {
+  "exec": "$HOME/.local/bin/voicetype waybar",
+  "return-type": "json",
+  // The daemon sends SIGRTMIN+8 on every state change, so the 10 s poll is
+  // only a fallback.  A 1 s interval spawned a Python process every second.
+  "interval": 10,
+  "signal": 8,
+  "format": "{}",
+  "tooltip": true,
+  "on-click": "$HOME/.local/bin/voicetype-trigger toggle",
+  "on-click-right": "$HOME/.local/bin/voicetype-trigger cancel",
+  "on-click-middle": "/usr/bin/kitty -e nvim $HOME/.config/voicetype/config.toml"
+}

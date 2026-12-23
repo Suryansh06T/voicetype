@@ -1,0 +1,30 @@
+/* --- voicetype Waybar module --- */
+#custom-voicetype {
+  padding: 0 10px;
+  color: #a6adc8;
+  font-size: 115%;
+}
+
+#custom-voicetype.preparing {
+  color: #f9e2af;
+}
+
+#custom-voicetype.recording {
+  color: #f38ba8;
+}
+
+#custom-voicetype.transcribing {
+  color: #f9e2af;
+}
+
+#custom-voicetype.fallback {
+  color: #fab387;
+}
+
+#custom-voicetype.error {
+  color: #f38ba8;
+}
+
+#custom-voicetype.offline {
+  color: #6c7086;
+}
