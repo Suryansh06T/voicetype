@@ -1,0 +1,12 @@
+#!/bin/sh
+# Launcher for the voicetype Python package.
+# Resolves symlinks so ~/.local/bin/voicetype works after install.
+set -e
+if ! /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+    echo "voicetype requires Python 3.11 or newer" >&2
+    exit 1
+fi
+self=$(readlink -f "$0")
+root=$(dirname "$(dirname "$self")")
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m voicetype "$@"

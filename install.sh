@@ -18,6 +18,11 @@ mkdir -p "$APP_HOME" "$MODEL_DIR" "$CONFIG_DIR" "$BIN_DIR" \
 
 echo "==> installing voicetype"
 
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+  echo "error: voicetype requires Python 3.11 or newer" >&2
+  exit 1
+fi
+
 missing=0
 for cmd in pw-record wtype wl-copy notify-send; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -67,8 +72,8 @@ else
   echo "    whisper: $(command -v whisper-cli 2>/dev/null || echo "$WHISPER_BIN")"
 fi
 
-ln -sfn "$REPO_DIR/voicetype" "$BIN_DIR/voicetype"
-chmod +x "$REPO_DIR/voicetype" "$REPO_DIR/voicetype-trigger"
+ln -sfn "$REPO_DIR/bin/voicetype" "$BIN_DIR/voicetype"
+chmod +x "$REPO_DIR/bin/voicetype" "$REPO_DIR/voicetype-trigger"
 ln -sfn "$REPO_DIR/voicetype-trigger" "$BIN_DIR/voicetype-trigger"
 echo "    command: $BIN_DIR/voicetype"
 echo "    hotkey client: $BIN_DIR/voicetype-trigger"

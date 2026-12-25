@@ -40,8 +40,10 @@ fi
 
 # No socket, or no usable transport: the Python client can auto-start the
 # daemon and reports errors.
-self="$(dirname "$0")/voicetype"
-if [ -x "$self" ]; then
-    exec "$self" "$cmd"
-fi
+here=$(dirname "$0")
+for candidate in "$here/voicetype" "$here/../bin/voicetype"; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        exec "$candidate" "$cmd"
+    fi
+done
 exec voicetype "$cmd"

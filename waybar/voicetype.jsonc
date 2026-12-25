@@ -14,5 +14,5 @@
   "tooltip": true,
   "on-click": "/home/tomato/.local/bin/voicetype-trigger toggle",
   "on-click-right": "/home/tomato/.local/bin/voicetype-trigger cancel",
-  "on-click-middle": "/usr/bin/kitty -e nvim /home/tomato/.config/voicetype/config.toml"
+  "on-click-middle": "foot nvim /home/tomato/.config/voicetype/config.toml"
 }

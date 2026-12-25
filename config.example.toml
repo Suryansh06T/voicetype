@@ -21,6 +21,11 @@ punctuate = true
 # Stream raw PCM over WebSocket while recording (lower release-to-text latency).
 # Set false to upload the WAV after release via REST (for example behind a proxy).
 streaming = true
+# Silence (ms) before Deepgram finalizes a streaming segment.  Deepgram's
+# default is only 10 ms, which cuts context and hurts accuracy; since we only
+# use the final transcript after release, 2000 ms costs no perceived latency.
+# Use 0 to disable endpointing entirely.
+endpointing_ms = 2000
 # Maximum wait for the final transcript before falling back to local whisper.
 timeout_seconds = 10
 api_key_file = "~/.config/voicetype/deepgram.key"

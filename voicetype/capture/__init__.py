@@ -1,0 +1,1 @@
+"""voicetype capture package."""

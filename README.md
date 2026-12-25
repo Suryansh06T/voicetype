@@ -42,6 +42,8 @@ instead of starting Python on every key event.
 
 ## Install
 
+Requires Python 3.11+ (standard library only).
+
 ```bash
 cd ~/Runestone/Projects/voicetype
 ./install.sh
@@ -63,6 +65,19 @@ sudo pacman -S whisper-cpp ggml-vulkan
 ```
 
 `voicetype` will use `whisper-cli` from `PATH` when present.
+
+## Development
+
+The runtime is a Python package under `voicetype/` (`engines/` for
+transcription backends, `capture/` for audio/Bluetooth/typing, plus the daemon
+and CLI modules). `bin/voicetype` is the shell launcher symlinked by
+`install.sh`. Runtime code uses only the Python standard library.
+
+Run the test suite with pytest:
+
+```bash
+python3 -m pytest -q
+```
 
 ## Cloud keys
 
@@ -184,9 +199,11 @@ rewrites only the `primary` line in the config and restarts the daemon.
 
 ## Microphone profiles
 
-The default daily profile is the **internal mic for capture** and the headset
-for output. That removes the Bluetooth HFP profile switch from the start path:
-start is ~0.1 s instead of ~0.7–1.2 s, and the headset stays in A2DP.
+The recommended daily profile is the **internal mic for capture** and the
+headset for output (pin it with `voicetype mic internal`; with the shipped
+`device = ""` default, PipeWire's default source is used). That removes the
+Bluetooth HFP profile switch from the start path: start is ~0.1 s instead of
+~0.7–1.2 s, and the headset stays in A2DP.
 
 ```bash
 voicetype mic internal   # internal capture, HFP off, model VAD always
@@ -247,6 +264,7 @@ language = "en"
 smart_format = true
 punctuate = true
 streaming = true           # live WebSocket while recording; false = REST upload
+endpointing_ms = 2000      # segment on pauses this long (0 = never); 10ms default hurts quality
 timeout_seconds = 10       # then fall back to local whisper.cpp
 api_key_file = "~/.config/voicetype/deepgram.key"
 api_key_env = "DEEPGRAM_API_KEY"
